@@ -30,6 +30,7 @@ from typing import Any, cast
 MAX_PATH_LENGTH = 250
 MIN_VIDEO_SIZE_MB = 100
 MAIN_MOVIE_SIZE_RATIO = 1.1  # Minimum size ratio to consider a file as main movie (10% larger)
+MB = 1024 * 1024
 
 # ===================================
 
@@ -294,7 +295,7 @@ class MediaRenamer:
     })
 
     # Audio file extensions commonly used for audiobooks
-    AUDIOBOOK_EXTS: frozenset[str] = frozenset({'.mp3', '.m4b', '.aac', '.flac', '.wav', '.ogg'})
+    AUDIOBOOK_EXTS: frozenset[str] = frozenset({'.mp3', '.m4b', '.m4a', '.aac', '.aax', '.aaxc', '.flac', '.wav', '.ogg', '.opus'})
     # Keywords commonly found in audiobook folder/filenames
     AUDIOBOOK_KEYWORDS: list[str] = ['h[oö]rbuch', 'audiobook', 'hörspiel', 'hörbuch', 'audio book', 'hör-buch']
 
@@ -547,6 +548,42 @@ class MediaRenamer:
                     return True
         
         return False
+
+    def _is_audio_only_directory(self, directory: Path, max_depth: int = 3) -> bool:
+        """Detect directories that only contain audiobook-like media.
+
+        This keeps audio-only folders out of the TMDb flow even when the folder
+        name itself does not contain a clear audiobook keyword.
+        """
+        audio_found = False
+
+        def scan(current: Path, depth: int = 0) -> bool:
+            nonlocal audio_found
+
+            if depth > max_depth or current.name.lower() in self.IGNORE_DIRS:
+                return False
+
+            try:
+                for item in current.iterdir():
+                    if item.is_file():
+                        suffix = item.suffix.lower()
+                        if suffix in self.VIDEO_EXT:
+                            return True
+                        if suffix in self.AUDIOBOOK_EXTS:
+                            audio_found = True
+                    elif item.is_dir():
+                        if self._is_audiobook(item):
+                            audio_found = True
+                            continue
+                        if scan(item, depth + 1):
+                            return True
+            except OSError:
+                return False
+
+            return False
+
+        has_video = scan(directory)
+        return audio_found and not has_video
 
     # ==================== DETECTION ====================
 
@@ -1161,6 +1198,19 @@ class MediaRenamer:
         folder_name = folder.name
         named_match = re.match(r'^(?P<title>.+)\s\((?P<year>\d{4})\)\s\[(?P<tag>imdbid-(?P<imdb>tt\d{7,}))\]$', folder_name)
 
+        if self._is_audiobook(folder) or self._is_audio_only_directory(folder):
+            return ScanResult(
+                path=folder,
+                folder_name=folder_name,
+                detected_type=MediaType.UNKNOWN,
+                extracted_title=None,
+                extracted_year=None,
+                videos=[],
+                matches=[],
+                status=MatchStatus.SKIP,
+                error="Audiobook ignored",
+            )
+
         detected_type, videos = self._detect_type(folder)
         title, year = self._extract_title_year(folder_name)
 
@@ -1249,19 +1299,22 @@ class MediaRenamer:
             result.error = "No title"
             return result
 
-        print(f"  [DEBUG] Searching TMDb for: title='{title}', year='{year}', type={detected_type}")
+        if self.debug_series:
+            print(f"  [DEBUG] Searching TMDb for: title='{title}', year='{year}', type={detected_type}")
         
         matches = self._search_tmdb(title, year, detected_type)
         result.matches = matches
 
-        print(f"  [DEBUG] Found {len(matches)} matches")
-        for i, m in enumerate(matches[:3]):
-            print(f"    [{i+1}] {m.title} ({m.year}) [tmdb={m.tmdb_id}, imdb={m.imdb_id}]")
+        if self.debug_series:
+            print(f"  [DEBUG] Found {len(matches)} matches")
+            for i, m in enumerate(matches[:3]):
+                print(f"    [{i+1}] {m.title} ({m.year}) [tmdb={m.tmdb_id}, imdb={m.imdb_id}]")
 
         # Check if we have a saved manual mapping for this folder
         if folder_name in self._manual_mappings:
             saved_imdb_id = self._manual_mappings[folder_name]
-            print(f"  [DEBUG] Found saved mapping: {saved_imdb_id}")
+            if self.debug_series:
+                print(f"  [DEBUG] Found saved mapping: {saved_imdb_id}")
             # Try to look up the saved IMDB ID
             saved_match = self._manual_lookup(saved_imdb_id)
             if saved_match:
@@ -1404,6 +1457,7 @@ class MediaRenamer:
 
     def scan_all(self, folders: list[Path], show_progress: bool = True) -> list[ScanResult]:
         results: list[ScanResult] = []
+        ignored_audiobooks = 0
 
         if show_progress:
             print(f"\n  🔍 Scanning {len(folders)} folders...")
@@ -1413,7 +1467,8 @@ class MediaRenamer:
                 pct = (i + 1) / len(folders) * 100
                 print(f"  [{i+1}/{len(folders)}] {pct:.0f}% {folder.name[:40]}...", end="\r")
 
-            if self._is_audiobook(folder):
+            if self._is_audiobook(folder) or self._is_audio_only_directory(folder):
+                ignored_audiobooks += 1
                 continue
 
             result = self.scan_folder(folder)
@@ -1421,6 +1476,8 @@ class MediaRenamer:
 
         if show_progress:
             print(" " * 80, end="\r")
+            if ignored_audiobooks:
+                print(f"  ⊘ Ignored audiobook folders: {ignored_audiobooks}")
 
         # Group series folders for better context
         series_groups = self._group_series_folders(results)
@@ -1643,24 +1700,31 @@ class MediaRenamer:
                 print(f"    {status.value} {status.name}: {by_status[status]}")
 
         print(f"\n{'─' * 80}")
-        print(f"  {'#':>3}  {'St':>2}  {'Type':>4}  {'Folder':<35}  {'→ Match':<25}")
+        print(f"  {'#':>3}  {'St':>2}  {'Kind':<5}  {'Folder':<32}  Summary")
         print(f"{'─' * 80}")
 
         for i, r in enumerate(results, 1):
             status = r.status.value
-            mtype = r.detected_type.name[:4] if r.detected_type else "?"
-            folder = r.folder_name[:35]
+            kind = {
+                MediaType.MOVIE: 'MOV',
+                MediaType.SERIES: 'SER',
+                MediaType.COLLECTION: 'COL',
+                MediaType.UNKNOWN: 'UNK',
+            }.get(r.detected_type, '?')
+            folder = r.folder_name[:32]
             
             if r.selected_match:
-                match = f"→ {r.selected_match.title} ({r.selected_match.year})"
+                summary = f"{r.selected_match.title} ({r.selected_match.year})"
             elif r.matches:
-                match = f"→ [{len(r.matches)} matches]"
+                summary = f"{len(r.matches)} matches"
             elif r.error:
-                match = f"→ {r.error}"
+                summary = r.error
+            elif r.extracted_title:
+                summary = f"Detected: {r.extracted_title} ({r.extracted_year or '?'})"
             else:
-                match = ""
+                summary = ""
             
-            print(f"  {i:>3}  {status:>2}  {mtype:>4}  {folder:<35}  {match[:25]}")
+            print(f"  {i:>3}  {status:>2}  {kind:<5}  {folder:<32}  {summary[:32]}")
 
     def _build_series_batch_preview(
         self,

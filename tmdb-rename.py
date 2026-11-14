@@ -35,6 +35,15 @@ MB = 1024 * 1024
 # ===================================
 
 
+def ask(prompt: str) -> str:
+    """input() wrapper that exits gracefully on EOF instead of crashing with a traceback."""
+    try:
+        return input(prompt)
+    except EOFError:
+        print("\n  👋 EOF on stdin - exiting")
+        raise SystemExit(0)
+
+
 def get_tmdb_token() -> str | None:
     """Reads the TMDb access token from environment variables."""
     # Primary: TMDB_ACCESS_TOKEN
@@ -195,14 +204,11 @@ class MediaRenamer:
         r'\bAAC\b',
         r'\bAAC5[\s\.]?1D?\b',
         r'\bFLAC\b',
-        r'\bGerman\b',
+        # NOTE: full language names (German, Italian, French, ...) are NOT stripped
+        # here because they appear inside real movie titles ("The Italian Job",
+        # "The French Connection"). They are handled by END_ONLY_PATTERNS instead.
         r'\bGER\b',
-        r'\bEnglish\b',
         r'\bENG\b',
-        r'\bFrench\b',
-        r'\bSpanish\b',
-        r'\bItalian\b',
-        r'\bRussian\b',
         r'\bDL\b',
         r'\bDUBBED\b',
         r'\bDUAL\b',
@@ -277,6 +283,14 @@ class MediaRenamer:
         r'\bDC\b',
         r'\bHD\b',
         r'\bSD\b',
+        # Language tags are only stripped at the end of the name so that
+        # titles like "The Italian Job" or "The English Patient" survive.
+        r'\bGerman\b',
+        r'\bEnglish\b',
+        r'\bFrench\b',
+        r'\bSpanish\b',
+        r'\bItalian\b',
+        r'\bRussian\b',
     ]
 
     COLLECTION_PATTERNS = [
@@ -296,8 +310,11 @@ class MediaRenamer:
 
     # Audio file extensions commonly used for audiobooks
     AUDIOBOOK_EXTS: frozenset[str] = frozenset({'.mp3', '.m4b', '.m4a', '.aac', '.aax', '.aaxc', '.flac', '.wav', '.ogg', '.opus'})
+
+    # Ebook/document formats: folders containing only these are never treated as movies
+    BOOK_EXTS: frozenset[str] = frozenset({'.epub', '.mobi', '.azw', '.azw3', '.pdf', '.djvu', '.fb2', '.ibooks'})
     # Keywords commonly found in audiobook folder/filenames
-    AUDIOBOOK_KEYWORDS: list[str] = ['h[oö]rbuch', 'audiobook', 'hörspiel', 'hörbuch', 'audio book', 'hör-buch']
+    AUDIOBOOK_KEYWORDS: list[str] = ['h[oö]rbuch', 'audiobook', 'hörspiel', 'hörbuch', 'audio book', 'hör-buch', 'ebook', 'e-book']
 
     VIDEO_EXT = frozenset({'.mkv', '.mp4', '.avi', '.m4v', '.wmv', '.mov', '.ts', '.m2ts'})
     SUB_EXT = frozenset({'.srt', '.sub', '.ass', '.ssa', '.vtt', '.idx', '.sup'})
@@ -442,6 +459,13 @@ class MediaRenamer:
                 clean = clean[:-len(ext)]
                 break
 
+        # Strip multi-part / disc markers before general cleanup:
+        # "Movie_1_2" or "Movie - 2_2" (disc N of M), "CD1", "cd 2", "Disc 3", "1of2"
+        clean = re.sub(r'\s*[-_]\s*\d{1,2}\s*[-_]\s*\d{1,2}\s*$', '', clean)
+        clean = re.sub(r'\b[Cc][Dd]\s?\d{1,2}\b', ' ', clean)
+        clean = re.sub(r'\b[Dd]isc\s?\d{1,2}\b', ' ', clean)
+        clean = re.sub(r'\b\d{1,2}\s*of\s*\d{1,2}\b', ' ', clean, flags=re.I)
+
         clean = clean.replace('.', ' ').replace('_', ' ')
 
         for pat in [r'[Ss]\d{1,2}[Ee]\d{1,3}', r'\b[Ss]\d{1,2}\b', r'\d{1,2}[xX]\d{1,3}',
@@ -525,8 +549,8 @@ class MediaRenamer:
         Returns:
             bool: True if the path is identified as audiobook content
         """
-        # Check file extension for audio files
-        if path.is_file() and path.suffix.lower() in self.AUDIOBOOK_EXTS:
+        # Check file extension for audio or ebook files
+        if path.is_file() and (path.suffix.lower() in self.AUDIOBOOK_EXTS or path.suffix.lower() in self.BOOK_EXTS):
             return True
         
         # Check for audiobook keywords in filename or parent folder names
@@ -569,7 +593,7 @@ class MediaRenamer:
                         suffix = item.suffix.lower()
                         if suffix in self.VIDEO_EXT:
                             return True
-                        if suffix in self.AUDIOBOOK_EXTS:
+                        if suffix in self.AUDIOBOOK_EXTS or suffix in self.BOOK_EXTS:
                             audio_found = True
                     elif item.is_dir():
                         if self._is_audiobook(item):
@@ -947,10 +971,14 @@ class MediaRenamer:
             short3 = ' '.join(words[:3])
             variants.append((short3, year))
 
-        if ' - ' in title:
-            main_title = title.split(' - ')[0].strip()
+        # Split at the first dash (also en/em dashes) and try the left part:
+        # "The Italian Job – Jagd auf Millionen" -> "The Italian Job"
+        dash_split = re.split(r'\s+[–—-]\s+', title, maxsplit=1)
+        if len(dash_split) > 1:
+            main_title = dash_split[0].strip()
             if len(main_title) > 3:
                 variants.append((main_title, year))
+                variants.append((main_title, None))
 
         seen = set()
         unique = []
@@ -1339,17 +1367,20 @@ class MediaRenamer:
     def _prepare_collection_items(self, videos: list[VideoFile], collection_folder_name: str | None = None) -> list[CollectionItem]:
         items: list[CollectionItem] = []
 
-        # Helper to check if title is usable (not just any 5+ letter string)
-        def is_good_title(t: str | None) -> bool:
+        # Helper to check if a title is usable for a TMDb search.
+        # Single-word titles ("Crank", "Collateral") and short-word titles
+        # ("The One", "Bank Job") are real movies, so only reject clearly
+        # unusable strings. A lone short word ("War") is only trusted when
+        # a year is present.
+        def is_good_title(t: str | None, yr: str | None = None) -> bool:
             if not t or len(t) < 3:
                 return False
-            # Must have at least one word with 5+ letters AND at least 2 words total
-            words = re.findall(r'[a-zA-ZäöüÄÖÜß]{5,}', t, re.I)
-            if len(words) < 1:
+            words = re.findall(r'[a-zA-ZäöüÄÖÜß]+', t, re.I)
+            if not words:
                 return False
-            # Also check for at least 2 words (real titles usually have multiple words)
-            word_count = len(t.split())
-            return word_count >= 2
+            if len(words) == 1:
+                return bool(yr) or len(words[0]) >= 4
+            return True
 
         # Extract potential title from collection folder name
         # e.g., "My.Movie.1-5" -> "My Movie" (remove "1-5" part)
@@ -1372,13 +1403,13 @@ class MediaRenamer:
             # If video has a parent folder with good name, use that
             if v.parent_folder:
                 parent_title, parent_year = self._extract_title_year(v.parent_folder.name)
-                if is_good_title(parent_title):
+                if is_good_title(parent_title, parent_year):
                     title = parent_title
                     year = parent_year or year
 
             # If title is not usable, try collection folder name
             # e.g., "My.Awesome.Movie.1-5" with files "xyz1.mkv"
-            if not is_good_title(title) and is_good_title(collection_title):
+            if not is_good_title(title, year) and is_good_title(collection_title, collection_year):
                 # Try to extract movie number from filename (e.g., "xyz1" -> 1, "xyz2" -> 2)
                 filename_stem = v.path.stem
                 num_match = re.search(r'(\d+)$', filename_stem)
@@ -1395,6 +1426,16 @@ class MediaRenamer:
             if title:
                 matches = self._search_tmdb(title, year, MediaType.MOVIE)
 
+            # A single match counts as AUTO when the years match or are off by
+            # one (release year vs. German release year are often different).
+            def year_close(m: MediaMatch) -> bool:
+                try:
+                    return bool(year and m.year and abs(int(m.year) - int(year)) <= 1)
+                except (TypeError, ValueError):
+                    return False
+
+            is_auto = bool(matches) and len(matches) == 1 and year_close(matches[0])
+
             item = CollectionItem(
                 folder_path=v.parent_folder,
                 video_path=v.path,
@@ -1402,8 +1443,8 @@ class MediaRenamer:
                 extracted_title=title,
                 extracted_year=year,
                 matches=matches,
-                selected_match=matches[0] if len(matches) == 1 and year and matches[0].year == year else None,
-                status=MatchStatus.AUTO if (matches and len(matches) == 1 and year and matches[0].year == year) else MatchStatus.UNSURE
+                selected_match=matches[0] if is_auto else None,
+                status=MatchStatus.AUTO if is_auto else MatchStatus.UNSURE
             )
             items.append(item)
 
@@ -1550,7 +1591,7 @@ class MediaRenamer:
         """)
 
         while True:
-            choice = input("  Choice (Enter=accept AUTO entries): ").strip().lower()
+            choice = ask("  Choice (Enter=accept AUTO entries): ").strip().lower()
 
             if choice == 'q':
                 return []
@@ -1597,14 +1638,14 @@ class MediaRenamer:
                 print(f"    Enter = suggested #{default_idx + 1}")
 
                 while True:
-                    sel = input(f"\n  Choice (Enter=suggested #{default_idx + 1}): ").strip().lower()
+                    sel = ask(f"\n  Choice (Enter=suggested #{default_idx + 1}): ").strip().lower()
 
                     if sel == '0':
                         item.status = MatchStatus.SKIP
                         break
 
                     if sel == 'm' or sel == 'x':
-                        manual = input("  ID (tt.../TMDb/Titel): ").strip()
+                        manual = ask("  ID (tt.../TMDb/Titel): ").strip()
                         match = self._manual_lookup_direct(manual, result.folder_name if result else "")
                         if match:
                             item.selected_match = match
@@ -1632,13 +1673,17 @@ class MediaRenamer:
                     print("  ❌ Invalid")
             else:
                 print(f"\n  No matches. m/x = Manual, 0 = Skip")
-                sel = input("  Choice (Enter=Skip): ").strip().lower()
+                sel = ask("  Choice (Enter=Skip): ").strip().lower()
+
+                if sel in ('', '0'):
+                    item.status = MatchStatus.SKIP
+                    continue
 
                 if sel == 'm' or sel == 'x':
-                    manual = input("  ID (tt.../TMDb/Titel): ").strip()
+                    manual = ask("  ID (tt.../TMDb/Titel): ").strip()
                 else:
                     # Allow direct ID input
-                    manual = sel if sel else None
+                    manual = sel
 
                 if manual:
                     match = self._manual_lookup_direct(manual, result.folder_name if result else "")
@@ -1840,7 +1885,7 @@ class MediaRenamer:
         q        Quit
             """)
 
-            choice = input("  Choice (Enter=handle uncertain items): ").strip().lower()
+            choice = ask("  Choice (Enter=handle uncertain items): ").strip().lower()
 
             if choice == 'q':
                 return results
@@ -1860,7 +1905,7 @@ class MediaRenamer:
                 if dry_run:
                     print(f"\n  💡 Use -x to perform the renaming for real")
 
-                input("\n  Press <Enter> to continue...")
+                ask("\n  Press <Enter> to continue...")
                 self.show_scan_results(results)
                 continue
 
@@ -1937,14 +1982,14 @@ class MediaRenamer:
                         print(f"    Batch candidate: {default_match.title} ({default_match.year}){id_info}")
 
                     while True:
-                        sel = input(f"\n  Choice (Enter=suggested #{default_idx + 1}): ").strip().lower()
+                        sel = ask(f"\n  Choice (Enter=suggested #{default_idx + 1}): ").strip().lower()
 
                         if sel == '0':
                             result.status = MatchStatus.SKIP
                             break
 
                         if sel == 'm' or sel == 'x':
-                            manual = input("  ID (tt.../TMDb/Titel): ").strip()
+                            manual = ask("  ID (tt.../TMDb/Titel): ").strip()
                             match = self._manual_lookup_direct(manual, result.folder_name if result else "")
                             if match:
                                 result.selected_match = match
@@ -1972,13 +2017,17 @@ class MediaRenamer:
 
                 else:
                     print(f"\n  No matches. m/x = Manual | 0 = Skip")
-                    sel = input("  Choice (Enter=Skip): ").strip().lower()
+                    sel = ask("  Choice (Enter=Skip): ").strip().lower()
+
+                    if sel in ('', '0'):
+                        result.status = MatchStatus.SKIP
+                        continue
 
                     if sel == 'm' or sel == 'x':
-                        manual = input("  ID (tt.../TMDb/Titel): ").strip()
+                        manual = ask("  ID (tt.../TMDb/Titel): ").strip()
                     else:
                         # Allow direct ID input (e.g., user types tt0120188 directly)
-                        manual = sel if sel else None
+                        manual = sel
 
                     if manual:
                         match = self._manual_lookup_direct(manual, result.folder_name if result else "")
@@ -2274,6 +2323,13 @@ class MediaRenamer:
 
             try:
                 if result.path.is_dir():
+                    # Never touch folders without video files (books, audiobooks,
+                    # pictures, ...). This also guards against tmdb0 fallbacks.
+                    if not self._find_videos(result.path):
+                        print(f"     ⚠️  No video files found - skipped (non-video content left untouched)")
+                        skip += 1
+                        continue
+
                     new_dir = result.path.parent / new_name
                     is_series = is_series_result
 
@@ -2446,12 +2502,34 @@ class MediaRenamer:
                     new_dir = result.path.parent / new_name
 
                     if new_dir.exists():
-                        raise RenameError("Target folder already exists")
+                        if not new_dir.is_dir():
+                            raise RenameError("Target exists and is not a folder")
 
-                    new_dir.mkdir()
-                    new_file = new_dir / f"{new_name}{result.path.suffix}"
-                    self._do_rename(result.path, new_file)
-                    print(f"     ✅ Folder created + file moved")
+                        # Move the file into the existing folder instead of
+                        # failing (e.g. second CD of the same movie).
+                        new_file = new_dir / f"{new_name}{result.path.suffix}"
+                        if new_file.exists():
+                            # Derive the disc number from the original filename
+                            # ("..._2_2", "CD2") or count up until a free name is found.
+                            disc_m = (re.search(r'(\d{1,2})\s*[-_]\s*\d{1,2}\s*$', result.path.stem)
+                                      or re.search(r'[Cc][Dd]\s?(\d{1,2})', result.path.stem))
+                            n = int(disc_m.group(1)) if disc_m else 1
+                            new_file = None
+                            while n < 100:
+                                cand = new_dir / f"{new_name} CD{n}{result.path.suffix}"
+                                if not cand.exists():
+                                    new_file = cand
+                                    break
+                                n += 1
+                            if new_file is None:
+                                raise RenameError("Too many duplicate files in target folder")
+                        self._do_rename(result.path, new_file)
+                        print(f"     ✅ Moved into existing folder: {new_file.name}")
+                    else:
+                        new_dir.mkdir()
+                        new_file = new_dir / f"{new_name}{result.path.suffix}"
+                        self._do_rename(result.path, new_file)
+                        print(f"     ✅ Folder created + file moved")
 
                 self._commit()
                 result.status = MatchStatus.RENAMED

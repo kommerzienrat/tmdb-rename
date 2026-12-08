@@ -890,11 +890,24 @@ class MediaRenamer:
         value = re.sub(r"[^a-z0-9äöüß]+", " ", value)
         return re.sub(r"\s+", " ", value).strip()
 
+    def _title_key(self, value: str | None) -> str:
+        """Normalize a title for equality checks, ignoring and/und/& connectors.
+
+        "Rizzoli and Isles", "Rizzoli und Isles" and "Rizzoli & Isles" all
+        collapse to the same key, so a folder name and a TMDb title can be
+        compared without false negatives.
+        """
+        norm = self._normalize_title(value)
+        if not norm:
+            return ""
+        norm = re.sub(r'\b(?:and|und)\b', ' ', norm)
+        return re.sub(r"\s+", " ", norm).strip()
+
     def _default_match_index(self, matches: list[MediaMatch], title: str | None, year: str | None) -> int:
         if not matches:
             return 0
 
-        source = self._normalize_title(title)
+        source = self._title_key(title)
         best_idx = 0
         best_score = -1
 
@@ -903,7 +916,7 @@ class MediaRenamer:
             if year and match.year == year:
                 score += 3
 
-            candidate = self._normalize_title(match.title or match.original_title)
+            candidate = self._title_key(match.title or match.original_title)
             if source and candidate:
                 if source == candidate:
                     score += 3
@@ -1513,11 +1526,28 @@ class MediaRenamer:
         if not matches:
             result.status = MatchStatus.NONE
             result.error = "No matches"
-        elif len(matches) == 1 and year and matches[0].year == year:
-            result.status = MatchStatus.AUTO
-            result.selected_match = matches[0]
         else:
-            result.status = MatchStatus.UNSURE
+            # Auto-accept only when the choice is unambiguous: a single hit
+            # with a matching year, or exactly one hit whose title matches.
+            # Series folders usually carry no year, so requiring one left every
+            # season folder UNSURE; two same-titled remakes stay UNSURE.
+            key = self._title_key(title)
+            exact = [x for x in matches
+                     if key and self._title_key(x.title or x.original_title) == key]
+            if year:
+                exact = [x for x in exact if x.year == year]
+
+            chosen: MediaMatch | None = None
+            if len(matches) == 1 and year and matches[0].year == year:
+                chosen = matches[0]
+            elif len(exact) == 1:
+                chosen = exact[0]
+
+            if chosen:
+                result.status = MatchStatus.AUTO
+                result.selected_match = chosen
+            else:
+                result.status = MatchStatus.UNSURE
 
         return result
 
@@ -1630,6 +1660,12 @@ class MediaRenamer:
             print(" " * 80, end="\r")
             if ignored_audiobooks:
                 print(f"  ⊘ Ignored audiobook folders: {ignored_audiobooks}")
+
+        # A series spread over several season folders only needs one confident
+        # match; carry it over so the rest do not stay UNSURE.
+        applied = self._apply_series_batch(results) if self.series_batch_mode else 0
+        if applied and show_progress:
+            print(f"  🔗 Series batch: applied a confirmed match to {applied} more folder(s)")
 
         return results
 
@@ -1856,7 +1892,7 @@ class MediaRenamer:
                 print(f"    {status.value} {status.name}: {by_status[status]}")
 
         print(f"\n{'─' * 80}")
-        print(f"  {'#':>3}  {'St':>2}  {'Kind':<5}  {'Folder':<32}  Summary")
+        print(f"  {'#':>3}  {'St':>2}  {'Kind':<5}  {'Folder':<30}  Summary")
         print(f"{'─' * 80}")
 
         for i, r in enumerate(results, 1):
@@ -1867,20 +1903,23 @@ class MediaRenamer:
                 MediaType.COLLECTION: 'COL',
                 MediaType.UNKNOWN: 'UNK',
             }.get(r.detected_type, '?')
-            folder = r.folder_name[:32]
-            
+            folder = r.folder_name[:30]
+
             if r.selected_match:
-                summary = f"{r.selected_match.title} ({r.selected_match.year})"
+                match = r.selected_match
+                title = match.title or match.original_title or ''
+                # Keep the year visible: truncate the title, not the suffix.
+                summary = f"{title[:22]} ({match.year})"
             elif r.matches:
                 summary = f"{len(r.matches)} matches"
             elif r.error:
                 summary = r.error
             elif r.extracted_title:
-                summary = f"Detected: {r.extracted_title} ({r.extracted_year or '?'})"
+                summary = f"{r.extracted_title[:20]} ({r.extracted_year or '?'})"
             else:
                 summary = ""
-            
-            print(f"  {i:>3}  {status:>2}  {kind:<5}  {folder:<32}  {summary[:32]}")
+
+            print(f"  {i:>3}  {status:>2}  {kind:<5}  {folder:<30}  {summary[:30]}")
 
     def _build_series_batch_preview(
         self,
@@ -1914,10 +1953,13 @@ class MediaRenamer:
             entry = batches.setdefault(display_name, {
                 'imdb': imdb,
                 'folders': 0,
+                'pending': 0,
                 'seasons': set(),
                 'members': [],
             })
             entry['folders'] = int(entry['folders']) + 1  # type: ignore[union-attr]
+            if result.status in (MatchStatus.UNSURE, MatchStatus.NONE):
+                entry['pending'] = int(entry['pending']) + 1  # type: ignore[union-attr]
             members = entry['members']
             if isinstance(members, list):
                 members.append(result.folder_name)
@@ -1939,6 +1981,7 @@ class MediaRenamer:
                 'imdb': imdb,
                 'name': name,
                 'folders': folders,
+                'pending': int(info.get('pending', 0)),
                 'seasons': seasons,
                 'members': members,
             })
@@ -1949,6 +1992,108 @@ class MediaRenamer:
             str(item.get('name', '')).lower(),
         ))
         return preview
+
+    def _series_key(self, result: ScanResult) -> str:
+        return self._title_key(result.series_name or result.extracted_title or result.folder_name)
+
+    def _series_conflict(self, result: ScanResult, match: MediaMatch) -> bool:
+        """True when a folder clearly points at a different show.
+
+        Two shows can share a name ("The Office" US/UK). A differing year on
+        the folder's own best candidate is treated as a conflict, so a
+        confirmed match is not silently copied onto the wrong series.
+        """
+        if not result.matches or not match.year:
+            return False
+        idx = self._default_match_index(result.matches, result.extracted_title, result.extracted_year)
+        candidate = result.matches[idx]
+        if (candidate.tmdb_id, candidate.imdb_id) == (match.tmdb_id, match.imdb_id):
+            return False
+        return bool(candidate.year) and candidate.year != match.year
+
+    def _propagate_series_match(
+        self,
+        results: list[ScanResult],
+        source: ScanResult,
+        match: MediaMatch,
+    ) -> list[ScanResult]:
+        """Apply a confirmed series match to the other folders of that series."""
+        key = self._series_key(source)
+        if not key:
+            return []
+
+        applied: list[ScanResult] = []
+        for result in results:
+            if result is source or result.detected_type != MediaType.SERIES:
+                continue
+            if result.selected_match or result.status not in (MatchStatus.UNSURE, MatchStatus.NONE):
+                continue
+            if self._series_key(result) != key:
+                continue
+            if self._series_conflict(result, match):
+                continue
+            result.selected_match = match
+            result.status = MatchStatus.AUTO
+            applied.append(result)
+        return applied
+
+    def _apply_series_batch(self, results: list[ScanResult]) -> int:
+        """Resolve every multi-folder series group with one match.
+
+        Uses an already confirmed match when the group agrees on it, otherwise
+        the candidate most folders suggest. This is what makes "confirm once"
+        work for a series spread over several season folders.
+        """
+        groups: dict[str, list[ScanResult]] = {}
+        for result in results:
+            if result.detected_type != MediaType.SERIES:
+                continue
+            key = self._series_key(result)
+            if key:
+                groups.setdefault(key, []).append(result)
+
+        applied = 0
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+
+            confirmed = [m.selected_match for m in members
+                         if m.selected_match and m.status in (MatchStatus.AUTO, MatchStatus.MANUAL)]
+            match: MediaMatch | None = None
+            if confirmed:
+                identities = {(c.tmdb_id, c.imdb_id) for c in confirmed}
+                if len(identities) == 1:
+                    match = confirmed[0]
+
+            if match is None:
+                votes: dict[tuple[int, str | None], tuple[int, MediaMatch]] = {}
+                for member in members:
+                    if not member.matches:
+                        continue
+                    idx = self._default_match_index(
+                        member.matches, member.extracted_title, member.extracted_year)
+                    candidate = member.matches[idx]
+                    ident = (candidate.tmdb_id, candidate.imdb_id)
+                    count, _ = votes.get(ident, (0, candidate))
+                    votes[ident] = (count + 1, candidate)
+                if votes:
+                    _, (count, candidate) = max(votes.items(), key=lambda kv: kv[1][0])
+                    if count >= 2:
+                        match = candidate
+
+            if match is None:
+                continue
+
+            for member in members:
+                if member.selected_match or member.status not in (MatchStatus.UNSURE, MatchStatus.NONE):
+                    continue
+                if self._series_conflict(member, match):
+                    continue
+                member.selected_match = match
+                member.status = MatchStatus.AUTO
+                applied += 1
+
+        return applied
 
     def interactive_review(self, results: list[ScanResult], dry_run: bool = True) -> list[ScanResult]:
 
@@ -1965,32 +2110,41 @@ class MediaRenamer:
             print(f"\n{'═' * 80}")
             print(f"  🔧 INTERACTIVE REVIEW")
             print(f"{'═' * 80}")
+            skipped = sum(1 for r in results if r.status == MatchStatus.SKIP)
             print(f"\n  Status:")
-            print(f"    ✓ Ready: {len(ready)}   ? To review: {len(to_review)}   ✔ Done: {len(done)}")
+            print(f"    ✓ Ready: {len(ready)}   ? To review: {len(to_review)}   "
+                  f"⊘ Skipped: {skipped}   ✔ Done: {len(done)}")
 
+            merge_groups: list[dict[str, Any]] = []
+            group_word = "groups"
             if self.series_batch_mode:
                 preview = self._build_series_batch_preview(results, include_candidates=True)
-                merge_groups = [p for p in preview if int(p['folders']) > 1]  # type: ignore[arg-type]
+                merge_groups = [p for p in preview
+                                if int(p['folders']) > 1 and int(p.get('pending', 0)) > 0]  # type: ignore[arg-type]
                 if merge_groups:
-                    print(f"\n  🔗 Series batch preview ({len(merge_groups)} merge group(s)):")
+                    group_word = "group" if len(merge_groups) == 1 else "groups"
+                    print(f"\n  🔗 Series batch preview ({len(merge_groups)} {group_word}):")
                     for group in merge_groups:
                         name = str(group.get('name', ''))
                         folders = int(group['folders'])  # type: ignore[arg-type]
+                        pending = int(group.get('pending', 0))
                         seasons_obj = group.get('seasons', set())
                         seasons = seasons_obj if isinstance(seasons_obj, set) else set()
                         season_text = self._format_season_summary(seasons)
                         members_obj = group.get('members', [])
                         members = members_obj if isinstance(members_obj, list) else []
-                        members_short = ", ".join(m[:18] for m in members[:3])
+                        members_short = ", ".join(m[:18].strip() for m in members[:3])
                         more = " ..." if len(members) > 3 else ""
-                        print(f"    • {name[:56]} ← {folders} folders ({season_text})")
+                        print(f"    • {name[:56]} ← {folders} folders ({season_text}), {pending} open")
                         print(f"      sources: {members_short}{more}")
 
+            batch_line = (f"\n        b        Accept all series batches ({len(merge_groups)} {group_word})"
+                          if merge_groups else "")
             print(f"""
 
     Commands:
         <Enter>  Handle uncertain items ({len(to_review)})
-        x        Rename {len(ready)} now {'[DRY RUN]' if dry_run else '[EXECUTE]'}
+        x        Rename {len(ready)} now {'[DRY RUN]' if dry_run else '[EXECUTE]'}{batch_line}
         1,3,5    Specific numbers
         a        Review all
         l        Show list
@@ -2003,6 +2157,18 @@ class MediaRenamer:
                 return results
 
             if choice == 'l':
+                self.show_scan_results(results)
+                continue
+
+            if choice == 'b':
+                if not self.series_batch_mode:
+                    print("\n  ℹ️  Series batch mode is disabled (--no-series-batch)")
+                    continue
+                applied = self._apply_series_batch(results)
+                if applied:
+                    print(f"\n  🔗 Applied a series match to {applied} folder(s)")
+                else:
+                    print("\n  ℹ️  No series batch to apply")
                 self.show_scan_results(results)
                 continue
 
@@ -2043,8 +2209,14 @@ class MediaRenamer:
                 print("  ℹ️  Nothing to work on")
                 continue
 
-            for idx in indices:
+            # Folders settled by series propagation must not be asked again.
+            propagated: set[int] = set()
+
+            for pos, idx in enumerate(indices, 1):
                 result = results[idx]
+
+                if id(result) in propagated:
+                    continue
 
                 if result.status in (MatchStatus.DONE, MatchStatus.RENAMED):
                     continue
@@ -2056,7 +2228,7 @@ class MediaRenamer:
                     continue
 
                 print(f"\n{'─' * 80}")
-                print(f"  [{idx + 1}/{len(results)}] {result.folder_name[:60]}")
+                print(f"  [{pos}/{len(indices)}] {result.folder_name[:60]}")
                 print(f"{'─' * 80}")
 
                 if result.extracted_title:
@@ -2078,7 +2250,7 @@ class MediaRenamer:
                             id_info += f" [tmdbid-{m.tmdb_id}]"
                         print(f"    {year_match} {j}. {m.title} ({m.year}){id_info}")
 
-                    print(f"\n    0 = Skip | m/x = Manual")
+                    print(f"\n    0 = Skip | m = Manual")
                     print(f"    Enter = suggested #{default_idx + 1}")
 
                     if result.detected_type == MediaType.SERIES:
@@ -2091,6 +2263,15 @@ class MediaRenamer:
                         if not id_info:
                             id_info = " (IMDb pending)"
                         print(f"    Batch candidate: {default_match.title} ({default_match.year}){id_info}")
+                        siblings = sum(
+                            1 for r in results
+                            if r is not result
+                            and r.detected_type == MediaType.SERIES
+                            and self._series_key(r) == self._series_key(result)
+                            and r.status in (MatchStatus.UNSURE, MatchStatus.NONE)
+                        )
+                        if siblings:
+                            print(f"    ↳ Confirming also applies to {siblings} more folder(s) of this series")
 
                     while True:
                         sel = ask(f"\n  Choice (Enter=suggested #{default_idx + 1}): ").strip().lower()
@@ -2127,7 +2308,7 @@ class MediaRenamer:
                         print("  ❌ Invalid")
 
                 else:
-                    print(f"\n  No matches. m/x = Manual | 0 = Skip")
+                    print(f"\n  No matches. m = Manual | 0 = Skip")
                     sel = ask("  Choice (Enter=Skip): ").strip().lower()
 
                     if sel in ('', '0'):
@@ -2157,6 +2338,16 @@ class MediaRenamer:
                             result.status = MatchStatus.SKIP
                     else:
                         result.status = MatchStatus.SKIP
+
+                # Confirming one season folder should settle the whole series.
+                if (self.series_batch_mode
+                        and result.detected_type == MediaType.SERIES
+                        and result.selected_match
+                        and result.status in (MatchStatus.AUTO, MatchStatus.MANUAL)):
+                    extra = self._propagate_series_match(results, result, result.selected_match)
+                    if extra:
+                        propagated.update(id(x) for x in extra)
+                        print(f"  ↳ Applied to {len(extra)} more folder(s) of the same series")
 
             self.show_scan_results(results)
 

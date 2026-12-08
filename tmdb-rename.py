@@ -23,7 +23,7 @@ import urllib.request
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 # ========== CONFIGURATION ==========
 
@@ -218,6 +218,7 @@ class MediaRenamer:
         r'\b2160p\b',
         r'\b720p\b',
         r'\b480p\b',
+        r'\b\d{3,4}[xX]\d{3,4}\b',
         r'\b4K\b',
         r'\bUHD\b',
         r'\bBluRay\b',
@@ -233,6 +234,8 @@ class MediaRenamer:
         r'\bNF\b',
         r'\bHULU\b',
         r'\bDSNY\b',
+        r'\biTunesHD\b',
+        r'\biTunes\b',
         r'\bDVDRip\b',
         r'\bDVD\b',
         r'\bHDTV\b',
@@ -327,12 +330,36 @@ class MediaRenamer:
         'spa': 'es', 'spanish': 'es', 'ita': 'it', 'italian': 'it',
     }
 
+    # Language words that are release tags when they sit next to another tag.
+    # They are NOT stripped unconditionally, because they occur in real titles
+    # ("The Italian Job", "The English Patient", "The German Doctor").
+    LANGUAGE_TAGS = frozenset({
+        'german', 'english', 'french', 'spanish', 'italian', 'russian',
+        'deutsch', 'englisch', 'französisch', 'spanisch', 'italienisch', 'russisch',
+    })
+
+    # Release-tag tokens used to decide whether a neighbouring language word is
+    # a tag (e.g. "Complete German DD51" -> "German" is a tag).
+    RELEASE_TAG_TOKENS = frozenset({
+        'complete', 'dubbed', 'dub', 'dl', 'dual', 'multi', 'ml', 'proper',
+        'repack', 'internal', 'limited', 'extended', 'unrated', 'remastered',
+        'imax', 'theatrical', 'uncut', 'bluray', 'blu-ray', 'bdrip', 'brrip',
+        'web', 'webdl', 'web-dl', 'webrip', 'hdtv', 'pdtv', 'dvd', 'dvdrip',
+        'remux', 'hdrip', 'hd', 'sd', 'x264', 'x265', 'h264', 'h265', 'hevc',
+        'avc', 'vc1', 'vc-1', 'xvid', 'divx', 'ac3', 'eac3', 'aac', 'flac',
+        'dts', 'truehd', 'atmos', 'dd', 'ddp', 'hdr', 'hdr10', 'hdr10plus',
+        'dovi', 'dolby', 'vision', 'hlg', '10bit', '8bit', 'itunes',
+        'ituneshd', 'amzn', 'nf', 'hulu', 'dsny', 'ger', 'eng', 'fre', 'spa',
+        'ita',
+    })
+
     UMLAUTS = {'ae': 'ä', 'oe': 'ö', 'ue': 'ü', 'Ae': 'Ä', 'Oe': 'Ö', 'Ue': 'Ü'}
 
     EP_PATTERNS = [
         r'[Ss](\d{1,2})[Ee](\d{1,3})',
         r'[Ss](\d{1,2})[\.\-\s]?[Ee](\d{1,3})',
-        r'(\d{1,2})[xX](\d{1,3})',
+        # Guard against resolution strings like 1920x1080 / 1280x720.
+        r'(?<!\d)(\d{1,2})[xX](\d{1,3})(?!\d)',
     ]
 
     EP_ONLY_PATTERNS = [
@@ -345,7 +372,7 @@ class MediaRenamer:
         r'[Ss]eason\s*(\d{1,2})',
         r'[Ss]taffel\s*(\d{1,2})',
         r'(?:Staffel|Season)\s*(\d{1,2})',
-        r'S\s?(\d{1,2})\s*$',
+        r'(?<![A-Za-z])[Ss]\s?(\d{1,2})(?![0-9A-Za-z])',
         r'^\s*(\d{1,2})\s*x\s*\d{1,3}',  # Pattern like "1x01" at start of name
     ]
 
@@ -359,6 +386,8 @@ class MediaRenamer:
         series_batch_mode: bool = True,
     ):
         self.access_token = access_token
+        # v3 API keys (32 hex chars) are passed as ?api_key=, v4 tokens as Bearer.
+        self._is_v3_key = bool(re.fullmatch(r'[a-f0-9]{32}', access_token, re.I))
         self.interactive = interactive
         self.debug_series = debug_series
         self.series_batch_mode = series_batch_mode
@@ -396,10 +425,19 @@ class MediaRenamer:
 
     # ==================== FILESYSTEM ====================
 
+    @staticmethod
+    def _existing_ancestor(path: Path) -> Path:
+        current = path
+        while not current.exists():
+            if current.parent == current:
+                break
+            current = current.parent
+        return current
+
     def _same_fs(self, a: Path, b: Path) -> bool:
         try:
-            dev_a = (a if a.exists() else a.parent).stat().st_dev
-            dev_b = (b if b.exists() else b.parent).stat().st_dev
+            dev_a = self._existing_ancestor(a).stat().st_dev
+            dev_b = self._existing_ancestor(b).stat().st_dev
             return dev_a == dev_b
         except OSError:
             return False
@@ -407,6 +445,9 @@ class MediaRenamer:
     def _rename(self, src: Path, dst: Path) -> None:
         if not src.exists():
             raise RenameError(f"Source missing: {src.name}")
+        if len(str(dst)) > MAX_PATH_LENGTH:
+            raise RenameError(
+                f"Path too long ({len(str(dst))} > {MAX_PATH_LENGTH}): {dst.name}")
         if dst.exists() and src.resolve() != dst.resolve():
             raise RenameError(f"Destination exists: {dst.name}")
         if not self._same_fs(src, dst):
@@ -446,6 +487,41 @@ class MediaRenamer:
 
     # ==================== TITLE EXTRACTION ====================
 
+    def _is_release_tag_token(self, token: str) -> bool:
+        """Return True when a single token looks like a release tag."""
+        if not token:
+            return False
+        if token in self.RELEASE_TAG_TOKENS or token in self.LANGUAGE_TAGS:
+            return True
+        if re.fullmatch(r'\d{3,4}[pi]', token):
+            return True
+        if re.fullmatch(r'(?:dd|ddp)[57](?:[\.\s]?1)?', token):
+            return True
+        if re.fullmatch(r'(?:x|h)26[45]', token):
+            return True
+        return False
+
+    def _strip_language_tags(self, text: str) -> str:
+        """Remove language words that are clearly release tags.
+
+        A language word is only removed when its neighbour is another release
+        tag, so titles like "The Italian Job" or "The English Patient" survive.
+        """
+        tokens = text.split()
+        if not tokens:
+            return text
+
+        kept: list[str] = []
+        for i, token in enumerate(tokens):
+            low = token.lower().strip('.,;:()[]')
+            if low in self.LANGUAGE_TAGS:
+                prev = tokens[i - 1].lower().strip('.,;:()[]') if i > 0 else ''
+                nxt = tokens[i + 1].lower().strip('.,;:()[]') if i + 1 < len(tokens) else ''
+                if self._is_release_tag_token(prev) or self._is_release_tag_token(nxt):
+                    continue
+            kept.append(token)
+        return ' '.join(kept)
+
     def _extract_title_year(self, name: str) -> tuple[str | None, str | None]:
         # Skip audiobook folders entirely
         for keyword in self.AUDIOBOOK_KEYWORDS:
@@ -468,7 +544,8 @@ class MediaRenamer:
 
         clean = clean.replace('.', ' ').replace('_', ' ')
 
-        for pat in [r'[Ss]\d{1,2}[Ee]\d{1,3}', r'\b[Ss]\d{1,2}\b', r'\d{1,2}[xX]\d{1,3}',
+        for pat in [r'[Ss]\d{1,2}[Ee]\d{1,3}', r'\b[Ss]\d{1,2}\b',
+                r'(?<!\d)\d{1,2}[xX]\d{1,3}(?!\d)',
                 r'[Ss]eason\s?\d{1,2}', r'[Ss]taffel\s?\d{1,2}',
                 r'\b[Ee][Pp]?[\.\-\s]?\d{1,3}\b', r'\b(?:Episode|Folge)[\.\-\s]?\d{1,3}\b']:
             clean = re.sub(pat, ' ', clean, flags=re.I)
@@ -476,13 +553,40 @@ class MediaRenamer:
         for pat in self.COLLECTION_PATTERNS:
             clean = re.sub(pat, ' ', clean, flags=re.I)
 
-        year_m = re.search(r'\b(19\d{2}|20\d{2})\b', clean)
-        year = year_m[1] if year_m else None
+        # Drop language words that are release tags ("Complete German DD51"),
+        # but keep them inside real titles ("The Italian Job").
+        clean = self._strip_language_tags(clean)
 
-        if year:
-            year_pos = clean.find(year)
-            if year_pos > 10:
-                clean = clean[:year_pos + 4]
+        # A year is only a release year when it is plausible AND clearly marked
+        # as such: wrapped in parentheses or followed by another release tag.
+        # Otherwise it stays in the title, so "Wonder Woman 1984",
+        # "Death Race 2000" and "2001 A Space Odyssey" keep their year.
+        current_year = time.localtime().tm_year
+        year_matches = [
+            m for m in re.finditer(r'\b(19\d{2}|20\d{2})\b', clean)
+            if int(m.group(1)) <= current_year + 2
+        ]
+
+        def is_release_year(match: re.Match[str]) -> bool:
+            before = clean[match.start() - 1] if match.start() > 0 else ''
+            after = clean[match.end()] if match.end() < len(clean) else ''
+            if before == '(' and after == ')':
+                return True
+            rest = clean[match.end():].strip()
+            if rest:
+                next_token = rest.split()[0].lower().strip('.,;:()[]')
+                if self._is_release_tag_token(next_token):
+                    return True
+            return False
+
+        release_years = [m for m in year_matches if is_release_year(m)]
+        year = release_years[-1].group(1) if release_years else None
+
+        if release_years:
+            last = release_years[-1]
+            if last.start() > 10:
+                clean = clean[:last.end()]
+            clean = clean[:last.start()] + ' ' + clean[last.end():]
 
         for pat in self.RELEASE_PATTERNS:
             clean = re.sub(pat, ' ', clean, flags=re.I)
@@ -492,19 +596,23 @@ class MediaRenamer:
 
         clean = re.sub(r'^[a-z0-9]{2,8}[-_]\s*', '', clean, flags=re.I)
 
-        title = re.sub(r'\b(19\d{2}|20\d{2})\b', '', clean)
+        title = clean
 
         title = re.sub(r'\s+', ' ', title).strip()
         title = re.sub(r"[^\w\s&'\-äöüÄÖÜß]", '', title).strip()
         title = re.sub(r'\s+', ' ', title).strip()
         title = re.sub(r'^[\s\-]+|[\s\-]+$', '', title)
 
+        # A folder named only by its year ("1917") is a title, not a year.
+        if not title and year:
+            title, year = year, None
+
         if not title or len(title) < 2:
             return None, year
 
-        # Convert ASCII umlauts to actual umlauts for better search results
-        title = self._to_umlauts(title)
-
+        # Keep the source spelling here. Umlaut transliterations are only added
+        # as extra search variants, because reversing "ae/oe/ue" is ambiguous
+        # ("Michael" must not become "Michäl").
         return title, year
 
     def _is_cryptic_filename(self, filename: str) -> bool:
@@ -520,13 +628,17 @@ class MediaRenamer:
         return False
 
     def _to_umlauts(self, text: str) -> str:
-        """Convert ASCII representations of German umlauts to actual umlauts."""
+        """Convert ASCII umlaut spellings to umlauts for search variants.
+
+        Only converts after a consonant, which avoids the worst false positives
+        (e.g. word-initial "Ae"/"Oe"). Reversing "ae/oe/ue" is inherently
+        ambiguous, so this is only used for extra search variants and never for
+        the primary title.
+        """
         result = text
+        consonants = r'[bcdfghjklmnpqrstvwxzBCDFGHJKLMNPQRSTVWXZ]'
         for ascii_v, umlaut in self.UMLAUTS.items():
-            if ascii_v == 'ue':
-                result = re.sub(r'(?<=[bcdfghjklmnpqrstvwxzBCDFGHJKLMNPQRSTVWXZ])ue', umlaut, result)
-            else:
-                result = result.replace(ascii_v, umlaut)
+            result = re.sub(r'(?<=' + consonants + ')' + re.escape(ascii_v), umlaut, result)
         return result
 
     def _from_umlauts(self, text: str) -> str:
@@ -681,7 +793,7 @@ class MediaRenamer:
         season = self._extract_season_info(name)
         if season:
             # Look for episode number in patterns like "Episode 01" or "Ep 01"
-            ep_match = re.search(r'[Ee]p(?:isode)?\s*[#:]?\s*(\d{1,3})', name, re.IGNORECASE)
+            ep_match = re.search(r'(?:[Ee]p(?:isode)?|Folge)\s*[#:]?\s*(\d{1,3})', name, re.IGNORECASE)
             if ep_match:
                 try:
                     return EpisodeInfo(season=season, episode=int(ep_match.group(1)))
@@ -807,7 +919,7 @@ class MediaRenamer:
         return best_idx
 
     def _is_collection(self, folder_name: str, videos: list[VideoFile]) -> bool:
-        if re.search(r'[Ss]\d{1,2}[Ee]\d{1,3}|\d{1,2}[xX]\d{1,3}|season|staffel', folder_name, re.IGNORECASE):
+        if re.search(r'[Ss]\d{1,2}[Ee]\d{1,3}|(?<!\d)\d{1,2}[xX]\d{1,3}(?!\d)|season|staffel', folder_name, re.IGNORECASE):
             return False
 
         if any(v.episode_info for v in videos):
@@ -872,7 +984,7 @@ class MediaRenamer:
             dir_and_parent_names.append(directory.parent.name)
 
         for name in dir_and_parent_names:
-            if re.search(r's\d{1,2}|season|staffel', name, re.I):
+            if re.search(r'(?<![A-Za-z])[Ss]\d{1,2}(?![A-Za-z0-9])|season|staffel', name, re.I):
                 return MediaType.SERIES, videos
 
         # Enhanced series detection for separate episode folders
@@ -904,18 +1016,26 @@ class MediaRenamer:
 
     # ==================== TMDB API ====================
 
-    def _tmdb_request(self, endpoint: str, params: dict | None = None) -> dict | None:
+    def _tmdb_request(
+        self,
+        endpoint: str,
+        params: dict | None = None,
+        _retries: int = 0,
+    ) -> dict | None:
+        query = dict(params) if params else {}
+        if self._is_v3_key:
+            query['api_key'] = self.access_token
+
         url = f"{self.TMDB_BASE}{endpoint}"
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
 
         if url in self._cache:
             return self._cache[url]
 
-        headers = {
-            'Authorization': f'Bearer {self.access_token}',
-            'Content-Type': 'application/json'
-        }
+        headers = {'Content-Type': 'application/json'}
+        if not self._is_v3_key:
+            headers['Authorization'] = f'Bearer {self.access_token}'
 
         try:
             req = urllib.request.Request(url, headers=headers)
@@ -924,11 +1044,19 @@ class MediaRenamer:
                 self._cache[url] = data
                 return data
         except urllib.error.HTTPError as e:
-            if e.code == 429:
-                time.sleep(2)
-                return self._tmdb_request(endpoint, params)
+            if e.code == 429 and _retries < 3:
+                retry_after = e.headers.get('Retry-After') if e.headers else None
+                try:
+                    delay = float(retry_after) if retry_after else 2 ** _retries
+                except (TypeError, ValueError):
+                    delay = 2 ** _retries
+                time.sleep(min(delay, 30))
+                return self._tmdb_request(endpoint, params, _retries + 1)
+            if e.code != 404:
+                print(f"  ⚠ TMDb HTTP {e.code} ({endpoint}): {e.reason}", file=sys.stderr)
             return None
-        except Exception:
+        except Exception as e:
+            print(f"  ⚠ TMDb request failed ({endpoint}): {e}", file=sys.stderr)
             return None
 
     def _get_imdb_id(self, tmdb_id: int, media_type: str) -> str | None:
@@ -944,6 +1072,13 @@ class MediaRenamer:
         variants = []
 
         variants.append((title, year))
+
+        # A year stripped from the name may actually be part of the title
+        # ("Wonder Woman 1984", "Death Race 2000"). Try the recombined title
+        # before the year-less variant, which could match the wrong film.
+        if year:
+            variants.append((f"{title} {year}", None))
+
         variants.append((title, None))
 
         # Convert ASCII umlauts to actual umlauts (ue -> ü)
@@ -962,6 +1097,12 @@ class MediaRenamer:
             title_amp = re.sub(r'\s+[Aa]nd\s+', ' & ', title)
             variants.append((title_amp, year))
             variants.append((title_amp, None))
+
+        # German "und" is the same connector as "and" ("Rizzoli und Isles").
+        if re.search(r'\s+[Uu]nd\s+', title):
+            title_und = re.sub(r'\s+[Uu]nd\s+', ' & ', title)
+            variants.append((title_und, year))
+            variants.append((title_und, None))
 
         words = title.split()
         if len(words) > 3:
@@ -998,10 +1139,10 @@ class MediaRenamer:
 
         search_variants = self._generate_search_variants(title, year)
 
+        # Try every variant, but stop as soon as one yields an exact title+year
+        # match: further variants only cost API calls and cannot beat it.
         for query, yr in search_variants:
-            if len(results) >= 8:
-                break
-
+            confident = False
             params = {'query': query, 'language': 'de-DE', 'include_adult': 'false'}
             if yr:
                 params['year' if mtype != MediaType.SERIES else 'first_air_date_year'] = yr
@@ -1041,6 +1182,18 @@ class MediaRenamer:
                     media_type=media_str,
                     popularity=item.get('popularity', 0)
                 ))
+
+                if not confident:
+                    norm_query = self._normalize_title(query)
+                    norm_title = self._normalize_title(item_title)
+                    norm_orig = self._normalize_title(orig_title)
+                    title_ok = norm_query and norm_query in (norm_title, norm_orig)
+                    year_ok = not yr or item_year == yr
+                    if title_ok and year_ok:
+                        confident = True
+
+            if confident:
+                break
 
         if year:
             results.sort(key=lambda r: (0 if r.year == year else 1, -r.popularity))
@@ -1125,6 +1278,10 @@ class MediaRenamer:
             # TMDb ID with prefix
             tmdb_id = manual[5:].strip()
             if tmdb_id.isdigit():
+                # Resolve title/year from TMDb when possible, like the numeric branch.
+                tmdb_result = self._lookup_by_tmdb_id(int(tmdb_id))
+                if tmdb_result:
+                    return tmdb_result
                 return MediaMatch(
                     tmdb_id=int(tmdb_id),
                     imdb_id=f"tmdb{tmdb_id}",
@@ -1450,52 +1607,6 @@ class MediaRenamer:
 
         return items
 
-    def _group_series_folders(self, results: list[ScanResult]) -> dict[str, list[ScanResult]]:
-        """Group folders that likely belong to the same series based on name similarity.
-        
-        This helps with series where episodes are in separate folders by grouping them
-        together for better context during matching.
-        
-        Args:
-            results: List of scan results to group
-            
-        Returns:
-            dict: Mapping of series identifiers to lists of related results
-        """
-        series_groups: dict[str, list[ScanResult]] = {}
-        
-        for result in results:
-            if result.detected_type != MediaType.SERIES:
-                continue
-                
-            # Extract series name by removing season/episode info
-            series_name = result.folder_name
-            
-            # Remove season/episode patterns
-            for pattern in self.EP_PATTERNS + self.SEASON_PATTERNS:
-                series_name = re.sub(pattern, '', series_name, flags=re.IGNORECASE)
-            
-            # Clean up the name
-            series_name = re.sub(r'[^\w\s\-äöüÄÖÜ]', ' ', series_name)
-            series_name = re.sub(r'\s+', ' ', series_name).strip()
-            
-            # Use first significant word(s) as key for grouping
-            words = series_name.split()
-            if len(words) >= 2:
-                # Use first 2-3 words as series identifier
-                key = ' '.join(words[:min(3, len(words))]).lower()
-            elif words:
-                key = words[0].lower()
-            else:
-                key = series_name.lower()
-                
-            if key not in series_groups:
-                series_groups[key] = []
-            series_groups[key].append(result)
-        
-        # Only return groups with multiple entries
-        return {k: v for k, v in series_groups.items() if len(v) > 1}
-
     def scan_all(self, folders: list[Path], show_progress: bool = True) -> list[ScanResult]:
         results: list[ScanResult] = []
         ignored_audiobooks = 0
@@ -1519,20 +1630,6 @@ class MediaRenamer:
             print(" " * 80, end="\r")
             if ignored_audiobooks:
                 print(f"  ⊘ Ignored audiobook folders: {ignored_audiobooks}")
-
-        # Group series folders for better context
-        series_groups = self._group_series_folders(results)
-        
-        # Add context information to series results
-        for group_key, group_results in series_groups.items():
-            # If we have multiple folders for the same series,
-            # we can use this context to improve matching
-            if len(group_results) > 1:
-                for result in group_results:
-                    # We could add more sophisticated logic here to share information
-                    # between episodes of the same series, but for now we'll just
-                    # note that this is part of a group
-                    pass
 
         return results
 
@@ -1605,7 +1702,21 @@ class MediaRenamer:
 
             print("  ❌ Invalid")
 
-        if choice == 'a':
+        if choice == 's':
+            # "Rename everything": take the suggested match for every item that
+            # has one, skip the rest, and keep the existing subfolders.
+            for item in result.collection_items:
+                if item.selected_match:
+                    item.status = MatchStatus.AUTO
+                elif item.matches:
+                    default_idx = self._default_match_index(
+                        item.matches, item.extracted_title, item.extracted_year)
+                    item.selected_match = item.matches[default_idx]
+                    item.status = MatchStatus.AUTO
+                else:
+                    item.status = MatchStatus.SKIP
+            indices_to_review = []
+        elif choice == 'a':
             indices_to_review = list(range(len(result.collection_items)))
         else:
             indices_to_review = [i for i, item in enumerate(result.collection_items)
@@ -1842,9 +1953,10 @@ class MediaRenamer:
     def interactive_review(self, results: list[ScanResult], dry_run: bool = True) -> list[ScanResult]:
 
         while True:
+            # MANUAL entries already have a selected match and belong to "ready";
+            # listing them here too made them prompt again on <Enter>.
             to_review = [i for i, r in enumerate(results)
-                         if r.status in (MatchStatus.UNSURE, MatchStatus.NONE, MatchStatus.MANUAL)
-                         and r.status != MatchStatus.RENAMED]
+                         if r.status in (MatchStatus.UNSURE, MatchStatus.NONE)]
             ready = [i for i, r in enumerate(results)
                      if r.status in (MatchStatus.AUTO, MatchStatus.MANUAL) and r.selected_match]
             done = [i for i, r in enumerate(results)
@@ -1898,10 +2010,9 @@ class MediaRenamer:
                 ok, skip, err = self.execute_renames(results, dry_run=dry_run)
                 print(f"\n  Result: ✅ {ok}  ⏭️ {skip}  ❌ {err}")
 
-                for r in results:
-                    if r.status in (MatchStatus.AUTO, MatchStatus.MANUAL) and r.selected_match and not dry_run:
-                        r.status = MatchStatus.RENAMED
-
+                # execute_renames already marks successful renames as RENAMED.
+                # Do not blanket-mark here: failed/skipped entries must stay
+                # retryable instead of looking done.
                 if dry_run:
                     print(f"\n  💡 Use -x to perform the renaming for real")
 
@@ -2063,7 +2174,7 @@ class MediaRenamer:
         if not name:
             raise RenameError("Name empty after sanitization")
         if len(name) > 200:
-            raise RenameError(f"Name too long")
+            raise RenameError("Name too long")
         return name
 
     def _sub_lang(self, filename: str) -> str:
@@ -2142,21 +2253,25 @@ class MediaRenamer:
                 print(f"     🧭 SERIES DEBUG: move '{item.name}' -> 'Season {season:02d}/{target.name}' ({reason})")
             return True
 
-        removed_junk = 0
+        # Junk/sample files are moved to a hidden quarantine folder instead of
+        # being deleted, so a wrong decision stays recoverable.
+        trash_root = root_dir.parent / ".tmdb-rename-trash" / root_dir.name
+        quarantined = 0
         for item in [p for p in root_dir.rglob('*') if p.is_file()]:
             ext = item.suffix.lower()
             if ext in self.SCENE_TRASH_EXT or self._is_sample_video(item):
-                try:
-                    item.unlink()
-                    removed_junk += 1
+                if self._quarantine_file(item, trash_root):
+                    quarantined += 1
                     if self.debug_series:
-                        print(f"     🧭 SERIES DEBUG: remove junk '{item.name}'")
-                except OSError:
-                    pass
+                        print(f"     🧭 SERIES DEBUG: quarantine junk '{item.name}'")
 
+        # Never organize sample videos into season folders, even when
+        # quarantining failed (e.g. cross-filesystem).
         files = [
             item for item in root_dir.rglob('*')
-            if item.is_file() and item.suffix.lower() in episode_ext
+            if item.is_file()
+            and item.suffix.lower() in episode_ext
+            and not self._is_sample_video(item)
         ]
         for item in files:
             season, reason = self._season_inference_details(item, fallback=fallback_season)
@@ -2166,6 +2281,7 @@ class MediaRenamer:
             p for p in root_dir.rglob('*')
             if p.is_file()
             and p.suffix.lower() in episode_ext
+            and not self._is_sample_video(p)
             and p.parent != root_dir
             and not re.fullmatch(r'Season\s\d{2}', p.parent.name)
         ]
@@ -2185,8 +2301,8 @@ class MediaRenamer:
             except OSError:
                 pass
 
-        if removed_junk:
-            print(f"     🧹 Series cleanup: removed {removed_junk} junk/sample file(s)")
+        if quarantined:
+            print(f"     🧹 Series cleanup: quarantined {quarantined} junk/sample file(s) -> {trash_root}")
 
         return moved_files, used_seasons
 
@@ -2198,12 +2314,38 @@ class MediaRenamer:
         if len(ordered) == 1:
             return f"Season {ordered[0]:02d}"
 
-        return f"Seasons {ordered[0]:02d}-{ordered[-1]:02d}"
+        contiguous = ordered == list(range(ordered[0], ordered[-1] + 1))
+        if contiguous:
+            return f"Seasons {ordered[0]:02d}-{ordered[-1]:02d}"
+
+        return "Seasons " + ", ".join(f"{season:02d}" for season in ordered)
 
     def _is_sample_video(self, path: Path) -> bool:
         if path.suffix.lower() not in self.VIDEO_EXT:
             return False
         return bool(re.search(r'(^|[\._\-\s])sample([\._\-\s]|$)', path.stem, re.IGNORECASE))
+
+    def _quarantine_file(self, item: Path, trash_root: Path) -> bool:
+        """Move a junk/sample file into the quarantine folder.
+
+        Returns True when the file was moved. Files are never deleted, so a
+        wrong classification can be undone by the user (or by rollback).
+        """
+        if not self._same_fs(item, trash_root):
+            print(f"     ⚠️  Cannot quarantine cross-filesystem: {item.name}")
+            return False
+        try:
+            trash_root.mkdir(parents=True, exist_ok=True)
+            target = trash_root / item.name
+            counter = 2
+            while target.exists():
+                target = trash_root / f"{item.stem}.{counter}{item.suffix}"
+                counter += 1
+            self._do_rename(item, target)
+            return True
+        except (OSError, RenameError) as e:
+            print(f"     ⚠️  Could not quarantine {item.name}: {e}")
+            return False
 
     def execute_renames(self, results: list[ScanResult], dry_run: bool = True) -> tuple[int, int, int]:
         ok, skip, err = 0, 0, 0
@@ -2375,9 +2517,17 @@ class MediaRenamer:
                     renamed = 0
                     skipped = 0
                     
-                    # Get all video files and sort by size (largest first)
+                    # Get all video files and sort by size (largest first).
+                    # A file can vanish between listing and stat, so treat that
+                    # as size 0 instead of crashing the whole run.
+                    def _safe_size(path: Path) -> int:
+                        try:
+                            return path.stat().st_size
+                        except OSError:
+                            return 0
+
                     video_files = [f for f in working.iterdir() if f.is_file() and f.suffix.lower() in self.VIDEO_EXT]
-                    video_files.sort(key=lambda x: x.stat().st_size, reverse=True)
+                    video_files.sort(key=_safe_size, reverse=True)
                     
                     # Handle empty video files case
                     if not video_files:
@@ -2449,8 +2599,13 @@ class MediaRenamer:
                                 # Main movie should get the correct name - swap with smaller file
                                 smaller_file = target
                                 main_file = item
-                                main_size = main_file.stat().st_size
-                                smaller_size = smaller_file.stat().st_size
+                                try:
+                                    main_size = main_file.stat().st_size
+                                    smaller_size = smaller_file.stat().st_size
+                                except OSError as e:
+                                    print(f"     ⚠️  Cannot compare sizes, skipping swap: {e}")
+                                    skipped += 1
+                                    continue
                                 
                                 # Validate: warn if sizes are too close (main might not be main)
                                 size_ratio = main_size / smaller_size if smaller_size > 0 and main_size > 0 else 0

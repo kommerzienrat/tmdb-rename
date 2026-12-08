@@ -932,7 +932,8 @@ class MediaRenamer:
         return best_idx
 
     def _is_collection(self, folder_name: str, videos: list[VideoFile]) -> bool:
-        if re.search(r'[Ss]\d{1,2}[Ee]\d{1,3}|(?<!\d)\d{1,2}[xX]\d{1,3}(?!\d)|season|staffel', folder_name, re.IGNORECASE):
+        if re.search(r'[Ss]\d{1,2}[Ee]\d{1,3}|(?<!\d)\d{1,2}[xX]\d{1,3}(?!\d)|season|staffel'
+                     r'|(?<![A-Za-z])[Ss]\d{1,2}(?![A-Za-z0-9])', folder_name, re.IGNORECASE):
             return False
 
         if any(v.episode_info for v in videos):
@@ -984,21 +985,31 @@ class MediaRenamer:
         if eps:
             return MediaType.SERIES, videos
 
+        # A season marker in the folder (or parent) name wins over the
+        # collection/movie heuristics: "Show S03 Complete" is a season pack
+        # even when the episode filenames carry no SxxExx.
+        dir_and_parent_names = [directory.name]
+        if directory.parent:
+            dir_and_parent_names.append(directory.parent.name)
+        # A "Season 03" / "Staffel 3" subfolder is an equally strong signal.
+        try:
+            dir_and_parent_names.extend(
+                sub.name for sub in directory.iterdir()
+                if sub.is_dir() and sub.name.lower() not in self.IGNORE_DIRS
+            )
+        except OSError:
+            pass
+
+        for name in dir_and_parent_names:
+            if re.search(r'(?<![A-Za-z])[Ss]\d{1,2}(?![A-Za-z0-9])|season|staffel', name, re.I):
+                return MediaType.SERIES, videos
+
         if self._is_collection(directory.name, videos):
             return MediaType.COLLECTION, videos
 
         movies = [v for v in videos if v.media_type == MediaType.MOVIE]
         if movies and movies[0].size_gb > 1:
             return MediaType.MOVIE, videos
-
-        # Check for series patterns in directory name and parent directory name
-        dir_and_parent_names = [directory.name]
-        if directory.parent:
-            dir_and_parent_names.append(directory.parent.name)
-
-        for name in dir_and_parent_names:
-            if re.search(r'(?<![A-Za-z])[Ss]\d{1,2}(?![A-Za-z0-9])|season|staffel', name, re.I):
-                return MediaType.SERIES, videos
 
         # Enhanced series detection for separate episode folders
         # Check if we have episode info in any video files
@@ -2102,6 +2113,12 @@ class MediaRenamer:
             # listing them here too made them prompt again on <Enter>.
             to_review = [i for i, r in enumerate(results)
                          if r.status in (MatchStatus.UNSURE, MatchStatus.NONE)]
+            # Collections carry no selected_match, so they used to be invisible:
+            # neither "ready" nor "to_review". Surface them explicitly.
+            collections = [i for i, r in enumerate(results)
+                           if r.detected_type == MediaType.COLLECTION
+                           and r.status not in (MatchStatus.DONE, MatchStatus.RENAMED,
+                                                MatchStatus.SKIP)]
             ready = [i for i, r in enumerate(results)
                      if r.status in (MatchStatus.AUTO, MatchStatus.MANUAL) and r.selected_match]
             done = [i for i, r in enumerate(results)
@@ -2111,9 +2128,10 @@ class MediaRenamer:
             print(f"  🔧 INTERACTIVE REVIEW")
             print(f"{'═' * 80}")
             skipped = sum(1 for r in results if r.status == MatchStatus.SKIP)
+            collection_note = f"   📦 Collections: {len(collections)}" if collections else ""
             print(f"\n  Status:")
             print(f"    ✓ Ready: {len(ready)}   ? To review: {len(to_review)}   "
-                  f"⊘ Skipped: {skipped}   ✔ Done: {len(done)}")
+                  f"⊘ Skipped: {skipped}   ✔ Done: {len(done)}{collection_note}")
 
             merge_groups: list[dict[str, Any]] = []
             group_word = "groups"
@@ -2140,11 +2158,14 @@ class MediaRenamer:
 
             batch_line = (f"\n        b        Accept all series batches ({len(merge_groups)} {group_word})"
                           if merge_groups else "")
+            open_items = len(to_review) + len(collections)
+            collection_line = (f"\n        ⚠  {len(collections)} collection(s) are NOT renamed by x"
+                               f" - use <Enter> or a" if collections else "")
             print(f"""
 
     Commands:
-        <Enter>  Handle uncertain items ({len(to_review)})
-        x        Rename {len(ready)} now {'[DRY RUN]' if dry_run else '[EXECUTE]'}{batch_line}
+        <Enter>  Handle open items ({open_items})
+        x        Rename {len(ready)} now {'[DRY RUN]' if dry_run else '[EXECUTE]'}{batch_line}{collection_line}
         1,3,5    Specific numbers
         a        Review all
         l        Show list
@@ -2175,6 +2196,9 @@ class MediaRenamer:
             if choice == 'x':
                 ok, skip, err = self.execute_renames(results, dry_run=dry_run)
                 print(f"\n  Result: ✅ {ok}  ⏭️ {skip}  ❌ {err}")
+                if collections:
+                    print(f"  ⚠  {len(collections)} collection(s) were not renamed"
+                          f" - use <Enter> or a")
 
                 # execute_renames already marks successful renames as RENAMED.
                 # Do not blanket-mark here: failed/skipped entries must stay
@@ -2187,7 +2211,7 @@ class MediaRenamer:
                 continue
 
             if choice == '' or choice == 'auto':
-                indices = to_review
+                indices = to_review + collections
             elif choice == 'a':
                 indices = [i for i in range(len(results)) if results[i].status != MatchStatus.RENAMED]
             else:

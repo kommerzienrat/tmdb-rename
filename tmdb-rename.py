@@ -276,12 +276,6 @@ class MediaRenamer:
         # Release group suffix ("x264-GRP" -> " -GRP" after tag removal). The
         # leading whitespace keeps hyphenated titles like "Super-Hero" intact.
         r'(?:^|\s)-[A-Za-z0-9]+$',
-        # German title parts commonly found in releases
-        r'\bDie\s+Legende\s+der\s+Adlerkrieger\b',
-        r'\bDie\s+Legende\b',
-        r'\bDer\s+Legend\b',
-        r'\bDas\s+Abenteuer\b',
-        r'\bder\s+Adlerkrieger\b',
     ]
 
     END_ONLY_PATTERNS = [
@@ -1283,6 +1277,11 @@ class MediaRenamer:
             )
         return None
 
+    @staticmethod
+    def _warn_placeholder(ident: str, title: str) -> None:
+        print(f"  ⚠ {ident} not found on TMDb (or TMDb unreachable): "
+              f"using '{title}' without year")
+
     def _manual_lookup_direct(self, manual: str, folder_name: str = "",
                               prefer: str = 'movie') -> MediaMatch | None:
         """Resolve user input (IMDb ID, TMDb ID or title) to a MediaMatch.
@@ -1304,6 +1303,7 @@ class MediaRenamer:
             found = self._manual_lookup(imdb_id, prefer=prefer)
             if found:
                 return found
+            self._warn_placeholder(imdb_id, folder_name)
             return MediaMatch(
                 tmdb_id=0,
                 imdb_id=imdb_id,
@@ -1319,6 +1319,7 @@ class MediaRenamer:
             found = self._lookup_by_tmdb_id(tmdb_id, prefer=prefer)
             if found:
                 return found
+            self._warn_placeholder(f"tmdb:{tmdb_id}", folder_name)
             return MediaMatch(
                 tmdb_id=tmdb_id,
                 imdb_id=f"tmdb{tmdb_id}",
@@ -1414,7 +1415,7 @@ class MediaRenamer:
         # Already in target format. "[tmdbid-N]" is what execute_renames writes
         # when TMDb has no IMDb link, so it must count as done as well.
         named_match = re.match(
-            r'^(?P<title>.+)\s\((?P<year>\d{4})\)\s'
+            r'^(?P<title>.+?)(?:\s\((?P<year>\d{4})\))?\s'
             r'\[(?:imdbid-(?P<imdb>tt\d{7,})|tmdbid-(?P<tmdb>\d+))\]$',
             folder_name)
 
@@ -2757,7 +2758,9 @@ class MediaRenamer:
                 continue
 
             title = match.title or match.original_title
-            year = match.year or '0000'
+            # Unknown year (placeholder match, TMDb entry without date): leave it
+            # out instead of writing a fake "(0000)".
+            year_part = f" ({match.year})" if match.year else ""
 
             try:
                 # Determine ID format: imdbid- for IMDB (tt...), tmdbid- for TMDb (numbers)
@@ -2767,11 +2770,11 @@ class MediaRenamer:
                     else:
                         # TMDb fallback
                         id_str = f"[tmdbid-{match.tmdb_id}]" if match.tmdb_id else ""
-                    new_name = self._sanitize(f"{title} ({year}) {id_str}")
+                    new_name = self._sanitize(f"{title}{year_part} {id_str}")
                 elif match.tmdb_id:
-                    new_name = self._sanitize(f"{title} ({year}) [tmdbid-{match.tmdb_id}]")
+                    new_name = self._sanitize(f"{title}{year_part} [tmdbid-{match.tmdb_id}]")
                 else:
-                    new_name = self._sanitize(f"{title} ({year})")
+                    new_name = self._sanitize(f"{title}{year_part}")
             except RenameError as e:
                 print(f"\n  ❌ {result.folder_name}: {e}")
                 err += 1

@@ -288,3 +288,27 @@ def test_execute_needs_confirmation(renamer, tmp_path, monkeypatch):
     feed(monkeypatch, ["x", "n", "q", "y"])
     renamer.interactive_review(results, dry_run=False)
     assert called == []
+
+
+# ---------- unknown year / hardcoded title parts ----------
+
+def test_unknown_year_is_left_out(renamer, tmp_path):
+    folder = tmp_path / "lib" / "My.Movie.1080p"
+    make_video(folder / "movie.mkv")
+    match = tr.MediaMatch(0, "tt1234567", "My Movie", "", "", "movie")
+
+    ok, _, err = renamer.execute_renames([movie_result(folder, match)], dry_run=False)
+
+    assert (ok, err) == (1, 0)
+    assert (tmp_path / "lib" / "My Movie [imdbid-tt1234567]").is_dir()
+
+
+def test_named_folder_without_year_is_done(renamer, tmp_path):
+    folder = tmp_path / "lib" / "My Movie [imdbid-tt1234567]"
+    make_video(folder / "My Movie [imdbid-tt1234567].mkv")
+    assert renamer.scan_folder(folder).status == tr.MatchStatus.DONE
+
+
+def test_german_title_words_are_kept(renamer):
+    assert renamer._extract_title_year("Die Legende von Irgendwo 2010 German 1080p") == (
+        "Die Legende von Irgendwo", "2010")

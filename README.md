@@ -41,6 +41,8 @@ Useful options:
 
 Without an IMDb link on TMDb the target becomes `Title (Year) [tmdbid-NNNN]`.
 Folders already in `[imdbid-...]` or `[tmdbid-...]` format are reported as done.
+If the year is unknown (e.g. a manual ID TMDb could not resolve) it is left out
+instead of writing `(0000)`.
 
 ## Development
 

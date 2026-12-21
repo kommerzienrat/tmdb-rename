@@ -334,11 +334,10 @@ class MediaRenamer:
         'spa': 'es', 'spanish': 'es', 'ita': 'it', 'italian': 'it',
     }
 
-    # Language tokens accepted at the end of a subtitle stem ("Movie.de.srt").
-    SUB_LANG_CODES = {
-        **LANG_MAP,
-        'de': 'de', 'en': 'en', 'fr': 'fr', 'es': 'es', 'it': 'it',
-    }
+    # ISO 639-1 codes, only accepted as the very last stem token
+    # ("Movie.de.srt", "Movie.de.forced.srt"), because "it"/"es" are also
+    # title words.
+    SUB_ISO_CODES = frozenset({'de', 'en', 'fr', 'es', 'it'})
 
     # Language words that are release tags when they sit next to another tag.
     # They are NOT stripped unconditionally, because they occur in real titles
@@ -454,7 +453,14 @@ class MediaRenamer:
 
     @staticmethod
     def _is_same_file(a: Path, b: Path) -> bool:
-        """True when both paths point to the same inode (e.g. case-only rename)."""
+        """True when ``b`` is ``a`` with a different letter case only.
+
+        On case-insensitive filesystems both names resolve to one inode. The
+        name check keeps hard links (same inode, different name) out, because
+        os.rename() between two links of one file is a silent no-op.
+        """
+        if a.parent != b.parent or a.name.casefold() != b.name.casefold():
+            return False
         try:
             return os.path.samefile(a, b)
         except OSError:
@@ -612,9 +618,12 @@ class MediaRenamer:
         for pat in self.END_ONLY_PATTERNS:
             clean = re.sub(pat + r'\s*$', ' ', clean, flags=re.I)
 
-        # Scene prefix ("grp-movie.name"). Case-sensitive on purpose: a
-        # capitalised prefix is a title part ("Bug-Man", "Super-Hero").
-        clean = re.sub(r'^[a-z0-9]{2,8}[-_]\s*', '', clean)
+        # Scene prefix ("grp-movie.name"). Only stripped when at least two
+        # words remain, otherwise the prefix is part of a hyphenated title
+        # ("Bug-Man", "super-hero 2002").
+        stripped = re.sub(r'^[a-z0-9]{2,8}[-_]\s*', '', clean, flags=re.I)
+        if len(re.findall(r'\w+', stripped)) >= 2:
+            clean = stripped
 
         title = clean
 
@@ -2412,10 +2421,14 @@ class MediaRenamer:
         """
         low = filename.lower()
         tokens = re.split(r'[._\s]+', Path(low).stem)
-        tail = tokens[-3:]
-        forced = 'forced' in tail
-        lang = next((self.SUB_LANG_CODES[t] for t in reversed(tail)
-                     if t in self.SUB_LANG_CODES), None)
+        forced = 'forced' in tokens[-3:]
+        lang_tokens = [t for t in tokens if t != 'forced']
+        lang = None
+        if len(lang_tokens) > 1 and lang_tokens[-1] in self.SUB_ISO_CODES:
+            lang = lang_tokens[-1]
+        else:
+            lang = next((self.LANG_MAP[t] for t in reversed(lang_tokens[-3:])
+                         if t in self.LANG_MAP), None)
         if lang is None:
             for code, norm in self.LANG_MAP.items():
                 if re.search(rf'[._]{code}[._]', low):

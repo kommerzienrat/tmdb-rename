@@ -53,6 +53,8 @@ def movie_result(folder: Path, match: "tr.MediaMatch") -> "tr.ScanResult":
     ("X-Team", ("X-Team", None)),
     ("My.Awesome.Movie.2010.1080p.BluRay.x264-GRP", ("My Awesome Movie", "2010")),
     ("grp-my.awesome.movie.mkv", ("my awesome movie", None)),
+    ("ABC-My.Awesome.Movie", ("My Awesome Movie", None)),
+    ("super-hero.2002.german.dl.1080p.bluray.x264-grp", ("super-hero", "2002")),
     ("Road Race 2000", ("Road Race 2000", None)),
 ])
 def test_extract_title_year(renamer, name, expected):
@@ -85,6 +87,9 @@ def test_season_folder_used_when_file_has_no_season(renamer):
     ("Movie.ger.forced.srt", ".de.forced"),
     ("Movie.German.DL.1080p-GRP.srt", ".de"),
     ("Movie.srt", ""),
+    ("Let.It.Be.1970.srt", ""),
+    ("It.2017.srt", ""),
+    ("Movie.de.forced.srt", ".de.forced"),
 ])
 def test_sub_lang(renamer, name, expected):
     assert renamer._sub_lang(name) == expected
@@ -93,6 +98,13 @@ def test_sub_lang(renamer, name, expected):
 def test_ebook_keyword_is_word_bounded(renamer):
     assert renamer._extract_title_year("The Notebook 2004") != (None, None)
     assert renamer._extract_title_year("Some Author - eBook") == (None, None)
+
+
+def test_hard_links_are_not_same_file(renamer, tmp_path):
+    a = tmp_path / "a.mkv"
+    a.write_text("x")
+    os.link(a, tmp_path / "b.mkv")
+    assert not renamer._is_same_file(a, tmp_path / "b.mkv")
 
 
 # ---------- manual lookup ----------

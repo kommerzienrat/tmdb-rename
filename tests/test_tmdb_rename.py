@@ -237,3 +237,54 @@ def test_series_multi_season_pack(renamer, tmp_path):
     root = tmp_path / "lib" / "My Show (2011) [imdbid-tt7654321]"
     assert (root / "Season 01" / "My.Show.S01E01.mkv").exists()
     assert (root / "Season 02" / "My.Show.S02E01.mkv").exists()
+
+
+# ---------- interactive UI ----------
+
+def feed(monkeypatch, answers):
+    it = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(it))
+
+
+def ui_results(tmp_path):
+    a = tr.MediaMatch(1, "tt1234567", "My Movie", "My Movie", "2010", "movie")
+    b = tr.MediaMatch(2, "tt7654321", "My Movie", "My Movie", "1985", "movie")
+    mk = lambda name, typ, status, matches=(), sel=None, items=None: tr.ScanResult(
+        path=tmp_path / name, folder_name=name, detected_type=typ, extracted_title="My Movie",
+        extracted_year="2010", videos=[], matches=list(matches), selected_match=sel,
+        status=status, collection_items=items)
+    item = tr.CollectionItem(None, tmp_path / "Coll" / "x1.mkv", 2.0, "Film One", "2001", [])
+    return [
+        mk("Ready", tr.MediaType.MOVIE, tr.MatchStatus.AUTO, [a], a),
+        mk("Unsure1", tr.MediaType.MOVIE, tr.MatchStatus.UNSURE, [a, b]),
+        mk("Unsure2", tr.MediaType.MOVIE, tr.MatchStatus.UNSURE, [a, b]),
+        mk("Coll", tr.MediaType.COLLECTION, tr.MatchStatus.MANUAL, items=[item]),
+    ]
+
+
+def test_skipping_collection_does_not_duplicate_it(renamer, tmp_path, monkeypatch):
+    results = ui_results(tmp_path)
+    # Enter: open items -> skip Unsure1, skip Unsure2, skip collection -> quit
+    feed(monkeypatch, ["", "0", "0", "0", "q"])
+    out = renamer.interactive_review(results, dry_run=True)
+    assert [r.folder_name for r in out] == ["Ready", "Unsure1", "Unsure2", "Coll"]
+    assert out[3].status == tr.MatchStatus.SKIP
+
+
+def test_q_in_item_prompt_returns_to_menu(renamer, tmp_path, monkeypatch):
+    results = ui_results(tmp_path)
+    # Enter: pick #2 for Unsure1, q on Unsure2 -> back to menu -> quit
+    feed(monkeypatch, ["", "2", "q", "q"])
+    out = renamer.interactive_review(results, dry_run=True)
+    assert out[1].status == tr.MatchStatus.AUTO and out[1].selected_match.year == "1985"
+    assert out[2].status == tr.MatchStatus.UNSURE
+
+
+def test_execute_needs_confirmation(renamer, tmp_path, monkeypatch):
+    results = ui_results(tmp_path)
+    called = []
+    monkeypatch.setattr(renamer, "execute_renames", lambda *a, **k: called.append(1) or (0, 0, 0))
+    # x -> decline, q -> ready items pending -> confirm quit
+    feed(monkeypatch, ["x", "n", "q", "y"])
+    renamer.interactive_review(results, dry_run=False)
+    assert called == []

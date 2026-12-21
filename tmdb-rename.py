@@ -401,6 +401,8 @@ class MediaRenamer:
         self.debug_series = debug_series
         self.series_batch_mode = series_batch_mode
         self._ops: list[RenameOp] = []
+        # Set by handle_collection() when the user pressed q (back to menu).
+        self._back_to_menu = False
         self._cache: dict[str, Any] = {}
         
         # Manual mappings storage (folder_name -> imdb_id)
@@ -1710,7 +1712,8 @@ class MediaRenamer:
             print("  ❌ No items found")
             return []
 
-        print(f"\n  {len(result.collection_items)} movies found:\n")
+        n_items = len(result.collection_items)
+        print(f"\n  {n_items} {'movie' if n_items == 1 else 'movies'} found:\n")
 
         for i, item in enumerate(result.collection_items, 1):
             status = item.status.value
@@ -1728,8 +1731,10 @@ class MediaRenamer:
                 match_str = f"→ {item.selected_match.title} ({item.selected_match.year})"
                 if item.selected_match.imdb_id:
                     match_str += f" [{item.selected_match.imdb_id}]"
+            elif item.status == MatchStatus.DONE:
+                match_str = "→ (already prepared)"
             elif item.matches:
-                match_str = f"→ [{len(item.matches)} matches]"
+                match_str = f"→ [{self._plural(len(item.matches), 'match', 'matches')}]"
             else:
                 match_str = "→ (no matches)"
 
@@ -1748,30 +1753,35 @@ class MediaRenamer:
       Commands:
         <Enter>  Accept all AUTO entries, review uncertain only
         a        Review every movie individually
-        s        Rename everything (preserve existing subfolders)
-        0        Skip
-        q        Back
+        s        Accept all suggestions without review (renamed later by x)
+        0        Skip this collection
+        q        Back to menu (collection stays open)
         """)
 
         while True:
             choice = ask("  Choice (Enter=accept AUTO entries): ").strip().lower()
 
             if choice == 'q':
+                self._back_to_menu = True
                 return []
 
             if choice == '0':
                 result.status = MatchStatus.SKIP
-                return [result]
+                # Returning [result] here re-appended the collection to the
+                # result list, so it showed up twice.
+                return []
 
             if choice in ('', 's', 'a'):
                 break
 
-            print("  ❌ Invalid")
+            print("  ❌ Invalid - use Enter, a, s, 0 or q")
 
         if choice == 's':
             # "Rename everything": take the suggested match for every item that
             # has one, skip the rest, and keep the existing subfolders.
             for item in result.collection_items:
+                if item.status == MatchStatus.DONE:
+                    continue
                 if item.selected_match:
                     item.status = MatchStatus.AUTO
                 elif item.matches:
@@ -1783,12 +1793,16 @@ class MediaRenamer:
                     item.status = MatchStatus.SKIP
             indices_to_review = []
         elif choice == 'a':
-            indices_to_review = list(range(len(result.collection_items)))
+            indices_to_review = [i for i, item in enumerate(result.collection_items)
+                                 if item.status != MatchStatus.DONE]
         else:
             indices_to_review = [i for i, item in enumerate(result.collection_items)
-                                 if item.status != MatchStatus.AUTO]
+                                 if item.status not in (MatchStatus.AUTO, MatchStatus.DONE)]
 
+        stopped_early = False
         for idx in indices_to_review:
+            if stopped_early:
+                break
             item = result.collection_items[idx]
 
             print(f"\n{'─' * 60}")
@@ -1801,7 +1815,7 @@ class MediaRenamer:
             if item.matches:
                 default_idx = self._default_match_index(item.matches, item.extracted_title, item.extracted_year)
                 print(f"\n  Matches:")
-                for j, m in enumerate(item.matches[:6], 1):
+                for j, m in enumerate(item.matches, 1):
                     marker = "▶" if (j - 1) == default_idx else " "
                     id_info = ""
                     if m.imdb_id:
@@ -1810,19 +1824,22 @@ class MediaRenamer:
                         id_info += f" [tmdbid-{m.tmdb_id}]"
                     print(f"    {marker} {j}. {m.title} ({m.year}){id_info}")
 
-                print(f"\n    0 = Skip")
-                print(f"    m = Enter manual ID")
+                print(f"\n    0 = Skip | m = Manual ID/title | q = Back to menu")
                 print(f"    Enter = suggested #{default_idx + 1}")
 
                 while True:
                     sel = ask(f"\n  Choice (Enter=suggested #{default_idx + 1}): ").strip().lower()
+
+                    if sel == 'q':
+                        stopped_early = True
+                        break
 
                     if sel == '0':
                         item.status = MatchStatus.SKIP
                         break
 
                     if sel == 'm' or sel == 'x':
-                        manual = ask("  ID (tt.../TMDb/Titel): ").strip()
+                        manual = ask("  IMDb ID (tt...), TMDb ID or title: ").strip()
                         match = self._manual_lookup_direct(manual, item.extracted_title or (item.folder_path or item.video_path).stem)
                         if match:
                             item.selected_match = match
@@ -1835,9 +1852,9 @@ class MediaRenamer:
                                 print(f"  ✓ {match.title} ({match.year}) [{match.imdb_id}] (saved)")
                             else:
                                 print(f"  ✓ {match.title} ({match.year}) [{match.imdb_id}]")
-                        else:
-                            print("  ❌ Not found")
-                        break
+                            break
+                        print("  ❌ Not found - pick a number, try m again, or 0 to skip")
+                        continue
 
                     try:
                         num = int(sel) if sel else (default_idx + 1)
@@ -1847,17 +1864,22 @@ class MediaRenamer:
                             break
                     except ValueError:
                         pass
-                    print("  ❌ Invalid")
+                    print(f"  ❌ Invalid - enter 1-{len(item.matches)}, 0, m or q")
             else:
-                print(f"\n  No matches. m/x = Manual, 0 = Skip")
-                sel = ask("  Choice (Enter=Skip): ").strip().lower()
+                print(f"\n  No matches. m = Manual ID/title | 0 = Skip | q = Back to menu")
+                print(f"  (an IMDb/TMDb ID or title can also be typed directly)")
+                sel = ask("  Choice (Enter=Skip): ").strip()
+
+                if sel.lower() == 'q':
+                    stopped_early = True
+                    break
 
                 if sel in ('', '0'):
                     item.status = MatchStatus.SKIP
                     continue
 
-                if sel == 'm' or sel == 'x':
-                    manual = ask("  ID (tt.../TMDb/Titel): ").strip()
+                if sel.lower() in ('m', 'x'):
+                    manual = ask("  IMDb ID (tt...), TMDb ID or title: ").strip()
                 else:
                     # Allow direct ID input
                     manual = sel
@@ -1895,15 +1917,38 @@ class MediaRenamer:
                     status=item.status
                 )
                 new_results.append(new_result)
+                # Prepared once; a later visit must not add it again.
+                item.status = MatchStatus.DONE
 
         if new_results:
-            print(f"\n  ✓ {len(new_results)} movies prepared")
+            print(f"\n  ✓ {self._plural(len(new_results), 'movie', 'movies')} prepared (renamed by x)")
 
-        result.status = MatchStatus.SKIP
+        self._back_to_menu = stopped_early
+        pending = [i for i in result.collection_items
+                   if i.status in (MatchStatus.UNSURE, MatchStatus.NONE)]
+        if stopped_early and pending:
+            # Keep the collection open so the rest can be reviewed later.
+            print(f"  ↩ {self._plural(len(pending), 'movie', 'movies')} still open in this collection")
+        else:
+            result.status = MatchStatus.SKIP
 
         return new_results
 
     # ==================== UI ====================
+
+    @staticmethod
+    def _plural(n: int, one: str, many: str) -> str:
+        return f"{n} {one if n == 1 else many}"
+
+    # Above this many entries the full table is only printed on request (l),
+    # so large libraries do not scroll the menu away after every action.
+    AUTO_LIST_LIMIT = 40
+
+    def _maybe_show_list(self, results: list[ScanResult]) -> None:
+        if len(results) <= self.AUTO_LIST_LIMIT:
+            self.show_scan_results(results)
+        else:
+            print(f"\n  ℹ️  {len(results)} entries - press l to show the full list")
 
     def show_scan_results(self, results: list[ScanResult]) -> None:
         print(f"\n{'═' * 80}")
@@ -1941,7 +1986,7 @@ class MediaRenamer:
                 # Keep the year visible: truncate the title, not the suffix.
                 summary = f"{title[:22]} ({match.year})"
             elif r.matches:
-                summary = f"{len(r.matches)} matches"
+                summary = self._plural(len(r.matches), "match", "matches")
             elif r.error:
                 summary = r.error
             elif r.extracted_title:
@@ -2183,7 +2228,7 @@ class MediaRenamer:
             print(f"""
 
     Commands:
-        <Enter>  Handle open items ({open_items})
+        <Enter>  Handle open items ({open_items}); q inside a prompt returns here
         x        Rename {len(ready)} now {'[DRY RUN]' if dry_run else '[EXECUTE]'}{batch_line}{collection_line}
         1,3,5    Specific numbers
         a        Review all
@@ -2194,6 +2239,11 @@ class MediaRenamer:
             choice = ask("  Choice (Enter=handle uncertain items): ").strip().lower()
 
             if choice == 'q':
+                if not dry_run and ready:
+                    confirm = ask(f"  {self._plural(len(ready), 'folder is', 'folders are')} ready but not renamed."
+                                  f" Quit anyway? [y/N]: ").strip().lower()
+                    if confirm not in ('y', 'yes', 'j', 'ja'):
+                        continue
                 return results
 
             if choice == 'l':
@@ -2209,10 +2259,18 @@ class MediaRenamer:
                     print(f"\n  🔗 Applied a series match to {applied} folder(s)")
                 else:
                     print("\n  ℹ️  No series batch to apply")
-                self.show_scan_results(results)
+                self._maybe_show_list(results)
                 continue
 
             if choice == 'x':
+                if not ready:
+                    print("  ℹ️  Nothing ready to rename")
+                    continue
+                if not dry_run:
+                    confirm = ask(f"  Rename {self._plural(len(ready), 'folder', 'folders')} on disk now? [y/N]: ").strip().lower()
+                    if confirm not in ('y', 'yes', 'j', 'ja'):
+                        print("  ↩ Cancelled")
+                        continue
                 ok, skip, err = self.execute_renames(results, dry_run=dry_run)
                 print(f"\n  Result: ✅ {ok}  ⏭️ {skip}  ❌ {err}")
                 if collections:
@@ -2226,7 +2284,7 @@ class MediaRenamer:
                     print(f"\n  💡 Use -x to perform the renaming for real")
 
                 ask("\n  Press <Enter> to continue...")
-                self.show_scan_results(results)
+                self._maybe_show_list(results)
                 continue
 
             if choice == '' or choice == 'auto':
@@ -2254,6 +2312,8 @@ class MediaRenamer:
 
             # Folders settled by series propagation must not be asked again.
             propagated: set[int] = set()
+            # q inside an item prompt returns to the menu; decisions so far stay.
+            stop_review = False
 
             for pos, idx in enumerate(indices, 1):
                 result = results[idx]
@@ -2265,9 +2325,13 @@ class MediaRenamer:
                     continue
 
                 if result.detected_type == MediaType.COLLECTION:
+                    print(f"\n  [{pos}/{len(indices)}]")
+                    self._back_to_menu = False
                     new_results = self.handle_collection(result)
                     if new_results:
                         results.extend(new_results)
+                    if self._back_to_menu:
+                        break
                     continue
 
                 print(f"\n{'─' * 80}")
@@ -2284,7 +2348,7 @@ class MediaRenamer:
                 if result.matches:
                     default_idx = self._default_match_index(result.matches, result.extracted_title, result.extracted_year)
                     print(f"\n  Matches:")
-                    for j, m in enumerate(result.matches[:8], 1):
+                    for j, m in enumerate(result.matches, 1):
                         year_match = "▶" if (j - 1) == default_idx else " "
                         id_info = ""
                         if m.imdb_id:
@@ -2293,7 +2357,7 @@ class MediaRenamer:
                             id_info += f" [tmdbid-{m.tmdb_id}]"
                         print(f"    {year_match} {j}. {m.title} ({m.year}){id_info}")
 
-                    print(f"\n    0 = Skip | m = Manual")
+                    print(f"\n    0 = Skip | m = Manual ID/title | q = Back to menu")
                     print(f"    Enter = suggested #{default_idx + 1}")
 
                     if result.detected_type == MediaType.SERIES:
@@ -2319,12 +2383,16 @@ class MediaRenamer:
                     while True:
                         sel = ask(f"\n  Choice (Enter=suggested #{default_idx + 1}): ").strip().lower()
 
+                        if sel == 'q':
+                            stop_review = True
+                            break
+
                         if sel == '0':
                             result.status = MatchStatus.SKIP
                             break
 
                         if sel == 'm' or sel == 'x':
-                            manual = ask("  ID (tt.../TMDb/Titel): ").strip()
+                            manual = ask("  IMDb ID (tt...), TMDb ID or title: ").strip()
                             match = self._manual_lookup_direct(manual, result.extracted_title or result.folder_name, prefer=self._prefer_kind(result))
                             if match:
                                 result.selected_match = match
@@ -2336,9 +2404,9 @@ class MediaRenamer:
                                     print(f"  ✓ {match.title} ({match.year}) [{match.imdb_id}] (saved)")
                                 else:
                                     print(f"  ✓ {match.title} ({match.year}) [{match.imdb_id}]")
-                            else:
-                                print("  ❌ Not found")
-                            break
+                                break
+                            print("  ❌ Not found - pick a number, try m again, or 0 to skip")
+                            continue
 
                         try:
                             num = int(sel) if sel else (default_idx + 1)
@@ -2348,18 +2416,22 @@ class MediaRenamer:
                                 break
                         except ValueError:
                             pass
-                        print("  ❌ Invalid")
+                        print(f"  ❌ Invalid - enter 1-{len(result.matches)}, 0, m or q")
 
                 else:
-                    print(f"\n  No matches. m = Manual | 0 = Skip")
-                    sel = ask("  Choice (Enter=Skip): ").strip().lower()
+                    print(f"\n  No matches. m = Manual ID/title | 0 = Skip | q = Back to menu")
+                    print(f"  (an IMDb/TMDb ID or title can also be typed directly)")
+                    sel = ask("  Choice (Enter=Skip): ").strip()
+
+                    if sel.lower() == 'q':
+                        break
 
                     if sel in ('', '0'):
                         result.status = MatchStatus.SKIP
                         continue
 
-                    if sel == 'm' or sel == 'x':
-                        manual = ask("  ID (tt.../TMDb/Titel): ").strip()
+                    if sel.lower() in ('m', 'x'):
+                        manual = ask("  IMDb ID (tt...), TMDb ID or title: ").strip()
                     else:
                         # Allow direct ID input (e.g., user types tt0120188 directly)
                         manual = sel
@@ -2382,6 +2454,9 @@ class MediaRenamer:
                     else:
                         result.status = MatchStatus.SKIP
 
+                if stop_review:
+                    break
+
                 # Confirming one season folder should settle the whole series.
                 if (self.series_batch_mode
                         and result.detected_type == MediaType.SERIES
@@ -2392,7 +2467,7 @@ class MediaRenamer:
                         propagated.update(id(x) for x in extra)
                         print(f"  ↳ Applied to {len(extra)} more folder(s) of the same series")
 
-            self.show_scan_results(results)
+            self._maybe_show_list(results)
 
         return results
 

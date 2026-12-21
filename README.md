@@ -39,6 +39,17 @@ Useful options:
 - `--debug-series`  Show detailed season inference/move decisions per file
 - `--no-series-batch`  Disable grouping of multiple season folders of same series
 
+Without an IMDb link on TMDb the target becomes `Title (Year) [tmdbid-NNNN]`.
+Folders already in `[imdbid-...]` or `[tmdbid-...]` format are reported as done.
+
+## Development
+
+Offline test suite (no TMDb token or network needed):
+
+```sh
+uv run pytest
+```
+
 ## Series Handling
 
 - Season/episode patterns like `S01E02`, `1x02`, `E02`, `EP02`, `Folge 02`, `Episode 02` are recognized.

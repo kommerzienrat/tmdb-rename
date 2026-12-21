@@ -1,0 +1,16 @@
+[project]
+name = "tmdb-rename"
+version = "0.1.0"
+description = "Rename movie and TV folders using TMDb/IMDb metadata"
+requires-python = ">=3.10"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+# Single-file script, nothing to build or install.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

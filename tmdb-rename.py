@@ -8,7 +8,7 @@ Set environment variable:
     export TMDB_ACCESS_TOKEN="eyJ..."
 
 Or when running:
-    TMDB_ACCESS_TOKEN="eyJ..." python3 rename.py /path
+    TMDB_ACCESS_TOKEN="eyJ..." python3 tmdb-rename.py /path
 """
 
 import errno
@@ -273,7 +273,9 @@ class MediaRenamer:
         r'\bREPACK\b',
         r'\bINTERNAL\b',
         r'\bLIMITED\b',
-        r'-[A-Za-z0-9]+$',
+        # Release group suffix ("x264-GRP" -> " -GRP" after tag removal). The
+        # leading whitespace keeps hyphenated titles like "Super-Hero" intact.
+        r'(?:^|\s)-[A-Za-z0-9]+$',
         # German title parts commonly found in releases
         r'\bDie\s+Legende\s+der\s+Adlerkrieger\b',
         r'\bDie\s+Legende\b',
@@ -317,7 +319,9 @@ class MediaRenamer:
     # Ebook/document formats: folders containing only these are never treated as movies
     BOOK_EXTS: frozenset[str] = frozenset({'.epub', '.mobi', '.azw', '.azw3', '.pdf', '.djvu', '.fb2', '.ibooks'})
     # Keywords commonly found in audiobook folder/filenames
-    AUDIOBOOK_KEYWORDS: list[str] = ['h[oö]rbuch', 'audiobook', 'hörspiel', 'hörbuch', 'audio book', 'hör-buch', 'ebook', 'e-book']
+    AUDIOBOOK_KEYWORDS: list[str] = ['h[oö]rbuch', 'audiobook', 'hörspiel', 'hörbuch', 'audio book', 'hör-buch',
+                                   # word-bounded, so "Notebook" in a title is not a book
+                                   r'\be-?books?\b']
 
     VIDEO_EXT = frozenset({'.mkv', '.mp4', '.avi', '.m4v', '.wmv', '.mov', '.ts', '.m2ts'})
     SUB_EXT = frozenset({'.srt', '.sub', '.ass', '.ssa', '.vtt', '.idx', '.sup'})
@@ -328,6 +332,12 @@ class MediaRenamer:
         'ger': 'de', 'german': 'de', 'deu': 'de', 'deutsch': 'de',
         'eng': 'en', 'english': 'en', 'fre': 'fr', 'french': 'fr',
         'spa': 'es', 'spanish': 'es', 'ita': 'it', 'italian': 'it',
+    }
+
+    # Language tokens accepted at the end of a subtitle stem ("Movie.de.srt").
+    SUB_LANG_CODES = {
+        **LANG_MAP,
+        'de': 'de', 'en': 'en', 'fr': 'fr', 'es': 'es', 'it': 'it',
     }
 
     # Language words that are release tags when they sit next to another tag.
@@ -372,7 +382,7 @@ class MediaRenamer:
         r'[Ss]eason\s*(\d{1,2})',
         r'[Ss]taffel\s*(\d{1,2})',
         r'(?:Staffel|Season)\s*(\d{1,2})',
-        r'(?<![A-Za-z])[Ss]\s?(\d{1,2})(?![0-9A-Za-z])',
+        r"(?<![A-Za-z'’])[Ss]\s?(\d{1,2})(?![0-9A-Za-z])",
         r'^\s*(\d{1,2})\s*x\s*\d{1,3}',  # Pattern like "1x01" at start of name
     ]
 
@@ -442,13 +452,21 @@ class MediaRenamer:
         except OSError:
             return False
 
+    @staticmethod
+    def _is_same_file(a: Path, b: Path) -> bool:
+        """True when both paths point to the same inode (e.g. case-only rename)."""
+        try:
+            return os.path.samefile(a, b)
+        except OSError:
+            return False
+
     def _rename(self, src: Path, dst: Path) -> None:
         if not src.exists():
             raise RenameError(f"Source missing: {src.name}")
         if len(str(dst)) > MAX_PATH_LENGTH:
             raise RenameError(
                 f"Path too long ({len(str(dst))} > {MAX_PATH_LENGTH}): {dst.name}")
-        if dst.exists() and src.resolve() != dst.resolve():
+        if dst.exists() and not self._is_same_file(src, dst):
             raise RenameError(f"Destination exists: {dst.name}")
         if not self._same_fs(src, dst):
             raise RenameError("Cross-filesystem moves are not allowed")
@@ -594,7 +612,9 @@ class MediaRenamer:
         for pat in self.END_ONLY_PATTERNS:
             clean = re.sub(pat + r'\s*$', ' ', clean, flags=re.I)
 
-        clean = re.sub(r'^[a-z0-9]{2,8}[-_]\s*', '', clean, flags=re.I)
+        # Scene prefix ("grp-movie.name"). Case-sensitive on purpose: a
+        # capitalised prefix is a title part ("Bug-Man", "Super-Hero").
+        clean = re.sub(r'^[a-z0-9]{2,8}[-_]\s*', '', clean)
 
         title = clean
 
@@ -933,7 +953,7 @@ class MediaRenamer:
 
     def _is_collection(self, folder_name: str, videos: list[VideoFile]) -> bool:
         if re.search(r'[Ss]\d{1,2}[Ee]\d{1,3}|(?<!\d)\d{1,2}[xX]\d{1,3}(?!\d)|season|staffel'
-                     r'|(?<![A-Za-z])[Ss]\d{1,2}(?![A-Za-z0-9])', folder_name, re.IGNORECASE):
+                     r"|(?<![A-Za-z'’])[Ss]\d{1,2}(?![A-Za-z0-9])", folder_name, re.IGNORECASE):
             return False
 
         if any(v.episode_info for v in videos):
@@ -1001,7 +1021,7 @@ class MediaRenamer:
             pass
 
         for name in dir_and_parent_names:
-            if re.search(r'(?<![A-Za-z])[Ss]\d{1,2}(?![A-Za-z0-9])|season|staffel', name, re.I):
+            if re.search(r"(?<![A-Za-z'’])[Ss]\d{1,2}(?![A-Za-z0-9])|season|staffel", name, re.I):
                 return MediaType.SERIES, videos
 
         if self._is_collection(directory.name, videos):
@@ -1226,101 +1246,84 @@ class MediaRenamer:
 
         return results[:10]
 
-    def _lookup_by_tmdb_id(self, tmdb_id: int) -> MediaMatch | None:
-        """Look up a movie/TV show by TMDb ID."""
-        # Try as movie first
-        endpoint = f"/movie/{tmdb_id}"
+    def _lookup_by_tmdb_id(self, tmdb_id: int, prefer: str = 'movie') -> MediaMatch | None:
+        """Look up a movie/TV show by TMDb ID.
+
+        Movie and TV IDs are separate namespaces on TMDb, so the same number
+        can be a movie and a show. ``prefer`` ('movie' or 'tv') decides which
+        one is tried first; series folders should pass 'tv'.
+        """
+        if tmdb_id <= 0:
+            return None
+        order = ('tv', 'movie') if prefer == 'tv' else ('movie', 'tv')
         params = {'language': 'de-DE'}
-        data = self._tmdb_request(endpoint, params)
-
-        if data and 'id' in data:
-            imdb_id = self._get_imdb_id(tmdb_id, 'movie')
+        for media_type in order:
+            data = self._tmdb_request(f"/{media_type}/{tmdb_id}", params)
+            if not data or 'id' not in data:
+                continue
+            is_movie = media_type == 'movie'
             return MediaMatch(
                 tmdb_id=tmdb_id,
-                imdb_id=imdb_id,
-                title=data.get('title', ''),
-                original_title=data.get('original_title', ''),
-                year=(data.get('release_date', '') or '')[:4],
-                media_type='movie'
+                imdb_id=self._get_imdb_id(tmdb_id, media_type),
+                title=data.get('title' if is_movie else 'name', ''),
+                original_title=data.get('original_title' if is_movie else 'original_name', ''),
+                year=(data.get('release_date' if is_movie else 'first_air_date', '') or '')[:4],
+                media_type=media_type,
             )
-
-        # Try as TV series
-        endpoint = f"/tv/{tmdb_id}"
-        data = self._tmdb_request(endpoint, params)
-
-        if data and 'id' in data:
-            imdb_id = self._get_imdb_id(tmdb_id, 'tv')
-            return MediaMatch(
-                tmdb_id=tmdb_id,
-                imdb_id=imdb_id,
-                title=data.get('name', ''),
-                original_title=data.get('original_name', ''),
-                year=(data.get('first_air_date', '') or '')[:4],
-                media_type='tv'
-            )
-
         return None
 
-    def _manual_lookup_direct(self, manual: str, folder_name: str = "") -> MediaMatch | None:
-        """Create a MediaMatch directly from user input without TMDb lookup.
-        
-        This allows saving any ID the user provides, even if not found in TMDb.
+    def _manual_lookup_direct(self, manual: str, folder_name: str = "",
+                              prefer: str = 'movie') -> MediaMatch | None:
+        """Resolve user input (IMDb ID, TMDb ID or title) to a MediaMatch.
+
+        IDs are looked up on TMDb first to get the real title and year. Only if
+        TMDb does not know the ID, a placeholder match with ``folder_name`` as
+        title is returned, so any ID the user provides can still be saved.
         """
         if not manual:
             return None
-        
-        # Clean the input
+
         manual = manual.strip()
-        
-        # Determine if it's a TMDb or IMDB ID
-        if manual.startswith('tt'):
-            # IMDB ID
+        low = manual.lower()
+
+        if re.fullmatch(r'(?:imdb:)?tt\d{7,}', low):
+            imdb_id = low.removeprefix('imdb:')
+            # Without this lookup the raw folder name (release tags and all)
+            # became the title and the year was "0000".
+            found = self._manual_lookup(imdb_id, prefer=prefer)
+            if found:
+                return found
             return MediaMatch(
                 tmdb_id=0,
-                imdb_id=manual,
-                title=folder_name,  # Use folder name as fallback title
-                original_title="",
-                year="",
-                media_type='movie'
-            )
-        elif manual.isdigit():
-            # Try TMDb API first - this gets us proper title/year
-            tmdb_result = self._lookup_by_tmdb_id(int(manual))
-            if tmdb_result:
-                return tmdb_result
-            
-            # Fallback: just save the ID without proper title
-            return MediaMatch(
-                tmdb_id=int(manual),
-                imdb_id=f"tmdb{manual}",  # Use tmdb prefix
+                imdb_id=imdb_id,
                 title=folder_name,
                 original_title="",
                 year="",
-                media_type='movie'
+                media_type='tv' if prefer == 'tv' else 'movie',
             )
-        elif manual.startswith('tmdb:'):
-            # TMDb ID with prefix
-            tmdb_id = manual[5:].strip()
-            if tmdb_id.isdigit():
-                # Resolve title/year from TMDb when possible, like the numeric branch.
-                tmdb_result = self._lookup_by_tmdb_id(int(tmdb_id))
-                if tmdb_result:
-                    return tmdb_result
-                return MediaMatch(
-                    tmdb_id=int(tmdb_id),
-                    imdb_id=f"tmdb{tmdb_id}",
-                    title=folder_name,
-                    original_title="",
-                    year="",
-                    media_type='movie'
-                )
-        
-        # If it's a title, search as last resort
-        return self._manual_lookup(manual)
 
-    def _manual_lookup(self, manual: str) -> MediaMatch | None:
+        tmdb_m = re.fullmatch(r'(?:tmdb:\s*)?(\d+)', low)
+        if tmdb_m:
+            tmdb_id = int(tmdb_m.group(1))
+            found = self._lookup_by_tmdb_id(tmdb_id, prefer=prefer)
+            if found:
+                return found
+            return MediaMatch(
+                tmdb_id=tmdb_id,
+                imdb_id=f"tmdb{tmdb_id}",
+                title=folder_name,
+                original_title="",
+                year="",
+                media_type='tv' if prefer == 'tv' else 'movie',
+            )
+
+        # Anything else is treated as a title search.
+        return self._manual_lookup(manual, prefer=prefer)
+
+    def _manual_lookup(self, manual: str, prefer: str = 'movie') -> MediaMatch | None:
         if not manual:
             return None
+        manual = manual.strip()
 
         # Support explicit prefixes: imdb:tt1234567 or tmdb:12345
         manual_lower = manual.lower()
@@ -1330,22 +1333,29 @@ class MediaRenamer:
             # TMDb ID - directly fetch
             tmdb_id = manual[5:].strip()
             if tmdb_id.isdigit():
-                return self._lookup_by_tmdb_id(int(tmdb_id))
+                return self._lookup_by_tmdb_id(int(tmdb_id), prefer=prefer)
             return None
+        elif re.fullmatch(r'tmdb\d+', manual_lower):
+            # Saved mapping for an ID TMDb did not resolve ("tmdb12345").
+            # Previously this fell through to a title search for "tmdb12345".
+            return self._lookup_by_tmdb_id(int(manual[4:]), prefer=prefer)
         
         # For pure numeric input - ALWAYS treat as TMDb ID first
         # TMDb IDs are typically 5-7 digits, IMDB IDs need 'tt' prefix
         if manual.isdigit() and len(manual) >= 1:
             # Try as TMDb ID
-            tmdb_result = self._lookup_by_tmdb_id(int(manual))
+            tmdb_result = self._lookup_by_tmdb_id(int(manual), prefer=prefer)
             if tmdb_result:
                 return tmdb_result
             
             # If not found and starts with 0, try removing leading zero
-            if manual.startswith('0'):
-                tmdb_result = self._lookup_by_tmdb_id(int(manual.lstrip('0')))
+            if manual.startswith('0') and manual.lstrip('0'):
+                tmdb_result = self._lookup_by_tmdb_id(int(manual.lstrip('0')), prefer=prefer)
                 if tmdb_result:
                     return tmdb_result
+
+        if manual[:2].lower() == 'tt':
+            manual = 'tt' + manual[2:]
 
         # Check for tt prefix or 7+ digit IMDB ID (only if not already handled as TMDb)
         if manual.startswith('tt') or (manual.isdigit() and len(manual) >= 7):
@@ -1358,7 +1368,9 @@ class MediaRenamer:
                 data = self._tmdb_request(endpoint, params)
 
                 if data:
-                    results = data.get('movie_results', []) + data.get('tv_results', [])
+                    movies = data.get('movie_results', [])
+                    shows = data.get('tv_results', [])
+                    results = shows + movies if prefer == 'tv' else movies + shows
                     if results:
                         item = results[0]
                         is_movie = 'title' in item
@@ -1373,31 +1385,14 @@ class MediaRenamer:
 
         # If manual input is a title (contains letters and spaces), search for it
         if len(manual) > 2 and not manual.startswith('tt') and not manual.isdigit():
-            # Try searching as a movie title
-            search_results = self._search_tmdb(manual, None, MediaType.MOVIE)
-            if search_results:
-                best = search_results[0]
-                # Return match without IMDB validation - some TMDb entries have no IMDB
-                return MediaMatch(
-                    tmdb_id=best.tmdb_id,
-                    imdb_id=best.imdb_id,  # May be None, that's okay
-                    title=best.title,
-                    original_title=best.original_title,
-                    year=best.year,
-                    media_type=best.media_type
-                )
-            # Try as TV series
-            search_results = self._search_tmdb(manual, None, MediaType.SERIES)
-            if search_results:
-                best = search_results[0]
-                return MediaMatch(
-                    tmdb_id=best.tmdb_id,
-                    imdb_id=best.imdb_id,
-                    title=best.title,
-                    original_title=best.original_title,
-                    year=best.year,
-                    media_type=best.media_type
-                )
+            # Search movies and shows, the preferred kind first. The match is
+            # returned without IMDb validation: some TMDb entries have none.
+            kinds = ((MediaType.SERIES, MediaType.MOVIE) if prefer == 'tv'
+                     else (MediaType.MOVIE, MediaType.SERIES))
+            for kind in kinds:
+                search_results = self._search_tmdb(manual, None, kind)
+                if search_results:
+                    return search_results[0]
 
         return None
 
@@ -1405,7 +1400,12 @@ class MediaRenamer:
 
     def scan_folder(self, folder: Path) -> ScanResult:
         folder_name = folder.name
-        named_match = re.match(r'^(?P<title>.+)\s\((?P<year>\d{4})\)\s\[(?P<tag>imdbid-(?P<imdb>tt\d{7,}))\]$', folder_name)
+        # Already in target format. "[tmdbid-N]" is what execute_renames writes
+        # when TMDb has no IMDb link, so it must count as done as well.
+        named_match = re.match(
+            r'^(?P<title>.+)\s\((?P<year>\d{4})\)\s'
+            r'\[(?:imdbid-(?P<imdb>tt\d{7,})|tmdbid-(?P<tmdb>\d+))\]$',
+            folder_name)
 
         if self._is_audiobook(folder) or self._is_audio_only_directory(folder):
             return ScanResult(
@@ -1477,11 +1477,15 @@ class MediaRenamer:
 
             if named_match:
                 imdb_id = named_match.group('imdb')
-                series_match = self._manual_lookup(imdb_id)
+                tmdb_tag = int(named_match.group('tmdb') or 0)
+                if imdb_id:
+                    series_match = self._manual_lookup(imdb_id, prefer='tv')
+                else:
+                    series_match = self._lookup_by_tmdb_id(tmdb_tag, prefer='tv')
                 if not series_match:
                     series_match = MediaMatch(
-                        tmdb_id=0,
-                        imdb_id=imdb_id,
+                        tmdb_id=tmdb_tag,
+                        imdb_id=imdb_id or f"tmdb{tmdb_tag}",
                         title=title or folder_name,
                         original_title=title or folder_name,
                         year=year or '',
@@ -1503,6 +1507,21 @@ class MediaRenamer:
             result.collection_items = self._prepare_collection_items(videos, folder_name)
             return result
 
+        # A saved manual mapping wins over any search. Checked before the
+        # search (saves API calls) and before the title check, so folders
+        # whose name yields no title can still be mapped.
+        if folder_name in self._manual_mappings:
+            saved_id = self._manual_mappings[folder_name]
+            if self.debug_series:
+                print(f"  [DEBUG] Found saved mapping: {saved_id}")
+            saved_match = self._manual_lookup(saved_id, prefer=self._prefer_kind(result))
+            if saved_match:
+                result.selected_match = saved_match
+                result.status = MatchStatus.MANUAL
+                print(f"  ✓ Using saved match: {saved_match.title} ({saved_match.year}) [{saved_match.imdb_id}]")
+                return result
+            print(f"  ⚠ Saved mapping {saved_id} not found in TMDb, falling back to search")
+
         if not title:
             result.status = MatchStatus.NONE
             result.error = "No title"
@@ -1518,21 +1537,6 @@ class MediaRenamer:
             print(f"  [DEBUG] Found {len(matches)} matches")
             for i, m in enumerate(matches[:3]):
                 print(f"    [{i+1}] {m.title} ({m.year}) [tmdb={m.tmdb_id}, imdb={m.imdb_id}]")
-
-        # Check if we have a saved manual mapping for this folder
-        if folder_name in self._manual_mappings:
-            saved_imdb_id = self._manual_mappings[folder_name]
-            if self.debug_series:
-                print(f"  [DEBUG] Found saved mapping: {saved_imdb_id}")
-            # Try to look up the saved IMDB ID
-            saved_match = self._manual_lookup(saved_imdb_id)
-            if saved_match:
-                result.selected_match = saved_match
-                result.status = MatchStatus.MANUAL
-                print(f"  ✓ Using saved match: {saved_match.title} ({saved_match.year}) [{saved_match.imdb_id}]")
-                return result
-            else:
-                print(f"  ⚠ Saved mapping not found in TMDb, will try search results")
 
         if not matches:
             result.status = MatchStatus.NONE
@@ -1561,6 +1565,11 @@ class MediaRenamer:
                 result.status = MatchStatus.UNSURE
 
         return result
+
+    @staticmethod
+    def _prefer_kind(result: ScanResult) -> str:
+        """TMDb namespace to try first for manual IDs of this folder."""
+        return 'tv' if result.detected_type == MediaType.SERIES else 'movie'
 
     def _prepare_collection_items(self, videos: list[VideoFile], collection_folder_name: str | None = None) -> list[CollectionItem]:
         items: list[CollectionItem] = []
@@ -1660,11 +1669,12 @@ class MediaRenamer:
                 pct = (i + 1) / len(folders) * 100
                 print(f"  [{i+1}/{len(folders)}] {pct:.0f}% {folder.name[:40]}...", end="\r")
 
-            if self._is_audiobook(folder) or self._is_audio_only_directory(folder):
+            # scan_folder() runs the audiobook checks itself; reuse its verdict
+            # instead of walking the folder tree twice.
+            result = self.scan_folder(folder)
+            if result.error == "Audiobook ignored":
                 ignored_audiobooks += 1
                 continue
-
-            result = self.scan_folder(folder)
             results.append(result)
 
         if show_progress:
@@ -1804,7 +1814,7 @@ class MediaRenamer:
 
                     if sel == 'm' or sel == 'x':
                         manual = ask("  ID (tt.../TMDb/Titel): ").strip()
-                        match = self._manual_lookup_direct(manual, result.folder_name if result else "")
+                        match = self._manual_lookup_direct(manual, item.extracted_title or (item.folder_path or item.video_path).stem)
                         if match:
                             item.selected_match = match
                             item.status = MatchStatus.MANUAL
@@ -1844,7 +1854,7 @@ class MediaRenamer:
                     manual = sel
 
                 if manual:
-                    match = self._manual_lookup_direct(manual, result.folder_name if result else "")
+                    match = self._manual_lookup_direct(manual, item.extracted_title or (item.folder_path or item.video_path).stem)
                     if match:
                         item.selected_match = match
                         item.status = MatchStatus.MANUAL
@@ -2306,7 +2316,7 @@ class MediaRenamer:
 
                         if sel == 'm' or sel == 'x':
                             manual = ask("  ID (tt.../TMDb/Titel): ").strip()
-                            match = self._manual_lookup_direct(manual, result.folder_name if result else "")
+                            match = self._manual_lookup_direct(manual, result.extracted_title or result.folder_name, prefer=self._prefer_kind(result))
                             if match:
                                 result.selected_match = match
                                 result.status = MatchStatus.MANUAL
@@ -2346,7 +2356,7 @@ class MediaRenamer:
                         manual = sel
 
                     if manual:
-                        match = self._manual_lookup_direct(manual, result.folder_name if result else "")
+                        match = self._manual_lookup_direct(manual, result.extracted_title or result.folder_name, prefer=self._prefer_kind(result))
                         if match:
                             result.selected_match = match
                             result.status = MatchStatus.MANUAL
@@ -2393,13 +2403,27 @@ class MediaRenamer:
         return name
 
     def _sub_lang(self, filename: str) -> str:
+        """Return the subtitle language suffix, e.g. '.de', '.forced' or '.de.forced'.
+
+        The trailing tokens of the stem ("Movie.de.forced.srt") are checked
+        first, including ISO 639-1 codes. Only if they carry no language the
+        whole name is searched for the longer tags in LANG_MAP (legacy
+        behaviour for "Movie.German.DL...srt").
+        """
         low = filename.lower()
-        for code, norm in self.LANG_MAP.items():
-            if re.search(rf'[._]{code}[._]', low):
-                return f'.{norm}'
-        if re.search(r'[._]forced[._]', low):
-            return '.forced'
-        return ''
+        tokens = re.split(r'[._\s]+', Path(low).stem)
+        tail = tokens[-3:]
+        forced = 'forced' in tail
+        lang = next((self.SUB_LANG_CODES[t] for t in reversed(tail)
+                     if t in self.SUB_LANG_CODES), None)
+        if lang is None:
+            for code, norm in self.LANG_MAP.items():
+                if re.search(rf'[._]{code}[._]', low):
+                    lang = norm
+                    break
+        if not forced:
+            forced = bool(re.search(r'[._]forced[._]', low))
+        return (f'.{lang}' if lang else '') + ('.forced' if forced else '')
 
     def _season_inference_details(self, path: Path, fallback: int | None = None) -> tuple[int, str]:
         candidates = [path.name]
@@ -2407,6 +2431,14 @@ class MediaRenamer:
             candidates.append(path.parent.name)
         if path.parent and path.parent.parent:
             candidates.append(path.parent.parent.name)
+
+        # The file's own SxxExx / 1x02 marker is the strongest signal. It must
+        # win over a parent folder like "Show S01-S03", which would otherwise
+        # put every episode of a multi-season pack into Season 01.
+        for pat in self.EP_PATTERNS:
+            match = re.search(pat, path.name, re.IGNORECASE)
+            if match:
+                return int(match.group(1)), f"episode-pattern:{path.name}"
 
         for candidate in candidates:
             season = self._extract_season_info(candidate)
@@ -2618,14 +2650,15 @@ class MediaRenamer:
                 skip += 1
                 continue
 
-            if not match.imdb_id:
+            if not match.imdb_id and match.tmdb_id:
                 print(f"\n  🔍 Fetching IMDb ID for: {match.title} (TMDb: {match.tmdb_id})")
                 match.imdb_id = self._get_imdb_id(match.tmdb_id, match.media_type)
 
             # Allow films without IMDB if TMDb has no IMDB link
             use_imdb_id = match.imdb_id
             if not use_imdb_id:
-                # Only show warning but don't use tmdb prefix in filename
+                # Fall back to "[tmdbid-N]" (as documented in the README) so the
+                # folder still carries a unique ID that media servers can use.
                 print(f"  ⚠️ No IMDB ID available for: {match.title} (TMDb: {match.tmdb_id})")
                 use_imdb_id = None
 
@@ -2647,6 +2680,8 @@ class MediaRenamer:
                         # TMDb fallback
                         id_str = f"[tmdbid-{match.tmdb_id}]" if match.tmdb_id else ""
                     new_name = self._sanitize(f"{title} ({year}) {id_str}")
+                elif match.tmdb_id:
+                    new_name = self._sanitize(f"{title} ({year}) [tmdbid-{match.tmdb_id}]")
                 else:
                     new_name = self._sanitize(f"{title} ({year})")
             except RenameError as e:
@@ -2694,7 +2729,10 @@ class MediaRenamer:
                         raise RenameError("Cross-Filesystem")
 
                     if result.path.name != new_name:
-                        if new_dir.exists():
+                        # On case-insensitive filesystems (macOS, Windows) a
+                        # case-only rename makes new_dir "exist" as the source
+                        # itself; that is a plain rename, not a conflict/merge.
+                        if new_dir.exists() and not self._is_same_file(result.path, new_dir):
                             if not is_series:
                                 raise RenameError("Target already exists")
 
@@ -2744,16 +2782,22 @@ class MediaRenamer:
                     video_files = [f for f in working.iterdir() if f.is_file() and f.suffix.lower() in self.VIDEO_EXT]
                     video_files.sort(key=_safe_size, reverse=True)
                     
-                    # Handle empty video files case
+                    # Videos only in subfolders (e.g. "CD1/"): the folder rename
+                    # above already happened, so commit and count it instead of
+                    # leaving it uncommitted and unreported.
                     if not video_files:
-                        print(f"     ⚠️  No video files found in {working.name}")
+                        print(f"     ⚠️  No top-level video file in {working.name}: folder renamed, files unchanged")
+                        self._commit()
+                        result.status = MatchStatus.RENAMED
+                        ok += 1
                         continue
                     
                     # Identify the main movie (largest video file)
                     main_movie = video_files[0]
                     
-                    # First pass: handle non-video files and main movie
-                    for item in working.iterdir():
+                    # First pass: handle non-video files. Snapshot the listing,
+                    # because renaming while iterating a directory is undefined.
+                    for item in list(working.iterdir()):
                         if not item.is_file():
                             continue
                         ext = item.suffix.lower()
@@ -2770,14 +2814,17 @@ class MediaRenamer:
                         
                         if new_fn and item.name != new_fn:
                             target = working / new_fn
-                            if not target.exists():
+                            if not target.exists() or self._is_same_file(item, target):
                                 self._do_rename(item, target)
                                 renamed += 1
                             else:
                                 skipped += 1
                     
                     # Second pass: handle video files - main movie gets priority
+                    swapped_away: set[Path] = set()
                     for item in video_files:
+                        if item in swapped_away:
+                            continue
                         ext = item.suffix.lower()
                         is_main_movie = (item == main_movie)
                         
@@ -2797,7 +2844,7 @@ class MediaRenamer:
                             continue
                         
                         target = working / new_fn
-                        if not target.exists():
+                        if not target.exists() or self._is_same_file(item, target):
                             if not is_main_movie:
                                 # Warn about smaller video files
                                 try:
@@ -2832,41 +2879,26 @@ class MediaRenamer:
                                 temp_ext = smaller_file.suffix
                                 temp_name = working / f".tmp_swap_{int(time.time() * 1000)}{temp_ext}"
                                 
-                                # Atomic swap with rollback on failure
-                                swap_success = False
-                                try:
-                                    self._do_rename(smaller_file, temp_name)
-                                    self._do_rename(main_file, target)
-                                    self._do_rename(temp_name, working / main_file.name)
-                                    swap_success = True
-                                except Exception as e:
-                                    # Rollback: try to restore original state
-                                    print(f"     ❌ Swap failed: {e}")
-                                    if temp_name.exists():
-                                        # Temp was created, try to restore smaller_file
-                                        try:
-                                            os.rename(temp_name, smaller_file)
-                                        except Exception:
-                                            pass  # Rollback failed, log for manual recovery
-                                    if target.exists() and not main_file.exists():
-                                        # main_file was already renamed to target, try to restore
-                                        try:
-                                            os.rename(target, main_file)
-                                        except Exception:
-                                            pass  # Rollback failed, log for manual recovery
-                                    raise RenameError(f"Swap failed and rollback attempted: {e}")
-                                
-                                if swap_success:
-                                    print(f"     🔄 Swapped: {main_file.name} ({main_size/MB:.1f}MB) -> {target.name}")
-                                    print(f"        {smaller_file.name} ({smaller_size/MB:.1f}MB) -> {main_file.name}")
-                                    renamed += 2  # Two files were swapped
-                                    self._commit()
-                                    result.status = MatchStatus.RENAMED
+                                # Every step is recorded in self._ops, so on
+                                # failure the outer handler's _rollback() undoes
+                                # the swap together with the folder rename.
+                                # (A manual restore here used to run before
+                                # _rollback() and could undo steps twice.)
+                                self._do_rename(smaller_file, temp_name)
+                                self._do_rename(main_file, target)
+                                self._do_rename(temp_name, working / main_file.name)
+                                print(f"     🔄 Swapped: {main_file.name} ({main_size/MB:.1f}MB) -> {target.name}")
+                                print(f"        {smaller_file.name} ({smaller_size/MB:.1f}MB) -> {main_file.name}")
+                                renamed += 2  # Two files were swapped
+                                # The smaller file now lives under main_file's
+                                # old name; skip its stale path in this loop.
+                                swapped_away.add(smaller_file)
                             else:
                                 skipped += 1
 
+                    # ok/commit/status are handled once below for all branches
+                    # (counting here as well reported every movie twice).
                     print(f"     ✅ Folder + {renamed} files renamed" + (f" (skipped {skipped} duplicates)" if skipped else ""))
-                    ok += 1
 
                 else:
                     new_dir = result.path.parent / new_name
@@ -2960,7 +2992,7 @@ def print_token_help():
             chmod 600 ~/.tmdb_token
 
         Option 3: Command line
-            python3 rename.py /path -t "eyJ..."
+            python3 tmdb-rename.py /path -t "eyJ..."
 
 """)
 
@@ -3078,4 +3110,9 @@ Environment variables:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Exit cleanly on Ctrl-C instead of printing a traceback.
+        print("\n  👋 Aborted")
+        sys.exit(130)
